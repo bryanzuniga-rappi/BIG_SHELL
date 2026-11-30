@@ -19,7 +19,6 @@ from mother_base_theme import (
     render_action_card,
     render_system_stamp,
 )
-from modules.tactical_theme import command_bar_html, render_tactical_navigation
 
 
 st.set_page_config(
@@ -183,12 +182,10 @@ def render_installation_warnings() -> None:
 def main() -> None:
     inject_mother_base_theme()
     initialize_auth_state()
-    st.markdown(command_bar_html(st.session_state.get("mb_profile")), unsafe_allow_html=True)
     if not st.session_state["mb_authenticated"]:
         render_gateway()
         return
     render_installation_warnings()
-    render_tactical_navigation()
 
     selected_module = st.session_state.get("mb_module", MODULE_HOME)
     if selected_module == MODULE_PLANNING:

@@ -3319,30 +3319,6 @@ def render_database_health(health: dict[str, Any]) -> None:
         )
 
     rows = sort_health_rows_for_display(health["rows"])
-    # The same already-validated data, condensed for the operational view.
-    # No extra workbook read and no hidden removal of errors.
-    overview = {row["HOJA"]: row for row in rows}
-    columns = st.columns(4)
-    for column, sheet_name in zip(columns, ("CATALOGO", "STOCK", "SWA", "PILOTO")):
-        row = overview.get(sheet_name)
-        with column:
-            if row is None:
-                st.markdown(
-                    f'<div class="source-card error"><div class="source-card-name">{sheet_name}</div>'
-                    '<div class="source-card-result">SIN INFORMACIÓN VALIDADA</div></div>',
-                    unsafe_allow_html=True,
-                )
-                continue
-            state = "ok" if row["ESTADO"] == "OK" else "error"
-            st.markdown(
-                f'<div class="source-card {state}"><div class="source-card-name">{sheet_name}</div>'
-                f'<div class="tactical-source-count">{int(row.get("LINEAS", 0)):,}</div>'
-                f'<div class="source-card-meta">{html.escape(str(row["ESTADO"]))}</div></div>',
-                unsafe_allow_html=True,
-            )
-    errors = [row for row in rows if row["ESTADO"] == "ERROR"]
-    if errors:
-        st.warning("Fuentes por revisar: " + ", ".join(row["HOJA"] for row in errors))
     if not online:
         st.error(
             f"Se detectaron {health['error_count']} hojas con problemas. "
@@ -3353,7 +3329,7 @@ def render_database_health(health: dict[str, Any]) -> None:
 
 
 def _render_database_source_cards(rows: list[dict[str, Any]]) -> None:
-    """Full source diagnostics, still available behind the summary."""
+    """Original source cards, unchanged, grouped in the approved expander."""
     for section in ("INPUTS MANUALES", "ALEPH"):
         section_rows = [row for row in rows if database_section(row["HOJA"]) == section]
         if not section_rows:
@@ -12099,14 +12075,19 @@ def render_pre_run_confirmation_dialog() -> None:
 
 
 def render() -> None:
-    from modules.tactical_theme import outer_heaven_html
     inject_styles()
     inject_mother_base_theme()
     render_system_stamp("MODULE 01 / OUTER HEAVEN")
     is_raiden = st.session_state.get("mb_profile") == "RAIDEN"
 
     st.markdown(
-        outer_heaven_html(),
+        """
+        <section class="hero">
+            <span class="hero-kicker">LES ENFANTS TERRIBLES / MOTHER BASE</span>
+            <h1>OUTER<br>HEAVEN.</h1>
+            <p>Configura la misión y ejecuta los engines sobre un mismo presupuesto de stock, capacidad y tareas.</p>
+        </section>
+        """,
         unsafe_allow_html=True,
     )
 

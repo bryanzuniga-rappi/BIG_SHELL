@@ -307,7 +307,6 @@ def inject_mother_base_theme() -> None:
     )
 
 
-    # Keep this after legacy rules: all modules share the final palette.
     st.markdown(tactical_styles(), unsafe_allow_html=True)
 
 
@@ -333,19 +332,19 @@ def render_action_card(
     """Renderiza una tarjeta completa como botón nativo de Streamlit."""
     tone_colors = {
         "acid": ("var(--acid)", "var(--ink)"),
-        "coral": ("#f0d4c9", "var(--ink)"),
+        "coral": ("var(--coral)", "var(--ink)"),
         "blue": ("var(--blue)", "var(--white)"),
         "orange": ("var(--orange)", "var(--ink)"),
-        "purple": ("#66745a", "#ffffff"),
+        "purple": ("#66745a", "#fffdf7"),
         "yellow": ("var(--yellow)", "var(--ink)"),
-        "violet": ("var(--violet)", "#ffffff"),
+        "violet": ("var(--violet)", "#fffdf7"),
         "pink": ("var(--pink)", "var(--ink)"),
         "white": ("var(--white)", "var(--ink)"),
     }
     active_background, active_foreground = tone_colors.get(
         tone, tone_colors["acid"]
     )
-    background = active_background if active else "var(--white)"
+    background = active_background if active else "#fffdf7"
     foreground = active_foreground if active else "#111111"
     badge_background = "#fffdf7" if active else "#111111"
     badge_foreground = "#111111" if active else "#fffdf7"
@@ -396,7 +395,7 @@ def render_action_card(
             justify-content: flex-start !important;
             padding: 20px 22px !important;
             border: 3px solid #111111 !important;
-            border-radius: 0 !important;
+            border-radius: 10px !important;
             box-shadow: 6px 6px 0 #111111 !important;
             color: {foreground} !important;
             background: {background} !important;
@@ -444,8 +443,8 @@ def render_action_card(
             color: inherit !important;
             white-space: pre-line !important;
             text-align: left !important;
-            font-size: .9rem !important;
-            font-weight: 400 !important;
+            font-size: .77rem !important;
+            font-weight: 700 !important;
             line-height: 1.45 !important;
         }}
 
