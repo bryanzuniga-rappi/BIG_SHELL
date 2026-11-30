@@ -1,6 +1,8 @@
 """Pruebas del toggle 'Bloquear envíos fuera de frecuencia' (SCHEDULE)."""
 
+from datetime import date
 from pathlib import Path
+import csv
 
 import openpyxl
 
@@ -68,6 +70,125 @@ def test_is_schedule_blocked_off_by_default():
     )
     # schedule_block_enabled default es False.
     assert engine.is_schedule_blocked(catalogs, 444, 100) is False
+
+
+def test_storage_block_is_per_store_and_uses_storage_of_actual_source():
+    catalogs = make_catalogs(
+        storage={10: "Refrigerated"},
+        blocked_storages_by_destination={100: frozenset({"refrigerated"})},
+        stores={
+            444: {"city": "CDMX", "city_norm": "CDMX", "warehouse_name": "O444"},
+            856: {"city": "MTY", "city_norm": "MTY", "warehouse_name": "O856"},
+            100: {"city": "CDMX", "city_norm": "CDMX", "warehouse_name": "STORE"},
+            101: {"city": "CDMX", "city_norm": "CDMX", "warehouse_name": "OTHER"},
+        },
+    )
+
+    assert engine.is_storage_blocked(catalogs, 856, 100, 10) is True
+    assert engine.is_delivery_blocked(catalogs, 856, 100, 10) is True
+    assert engine.is_storage_blocked(catalogs, 856, 101, 10) is False
+    # 444 se fuerza a ambiente aunque el SKU sea refrigerado en DATA.
+    assert engine.is_storage_blocked(catalogs, 444, 100, 10) is False
+
+
+def test_operational_bulk_rows_have_name_volume_and_text_planned_date():
+    catalogs = make_catalogs(
+        volume_m3={10: 0.25, 11: 0.5},
+        storage={10: "Freezer", 11: "Refrigerated"},
+        stores={
+            444: {"city": "CDMX", "city_norm": "CDMX", "warehouse_name": "O444"},
+            831: {"city": "CDMX", "city_norm": "CDMX", "warehouse_name": "O831"},
+            856: {"city": "MTY", "city_norm": "MTY", "warehouse_name": "O856"},
+            100: {"city": "CDMX", "city_norm": "CDMX", "warehouse_name": "Tienda prueba"},
+        },
+    )
+    rows = [
+        {"WAREHOUSE_SOURCE": 444, "WAREHOUSE_DESTINATION": 100, "RETAIL_ID": 10, "QUANTITY": 8},
+        {"WAREHOUSE_SOURCE": 856, "WAREHOUSE_DESTINATION": 100, "RETAIL_ID": 11, "QUANTITY": 3},
+    ]
+
+    engine.enrich_operational_bulk_rows(rows, catalogs, date(2026, 11, 29))
+
+    assert rows[0]["WAREHOUSE_NAME"] == "Tienda prueba"
+    assert rows[0]["TOTAL_M3"] == 2.0
+    assert rows[0]["STORAGE"] == "Room Temperature"  # 444 siempre ambiente.
+    assert rows[0]["PLANNED_DATE"] == "30-11-2026"
+    assert rows[1]["STORAGE"] == "Refrigerated"
+    assert rows[1]["PLANNED_DATE"] == "01-12-2026"
+
+
+def test_venom_bulk_rows_always_use_run_date_plus_four():
+    catalogs = make_catalogs(
+        stores={
+            444: {"city": "CDMX", "city_norm": "CDMX", "warehouse_name": "O444"},
+            100: {"city": "CDMX", "city_norm": "CDMX", "warehouse_name": "Tienda prueba"},
+        },
+        storage={10: "Freezer"},
+    )
+    rows = [{
+        "WAREHOUSE_SOURCE": 444,
+        "WAREHOUSE_DESTINATION": 100,
+        "RETAIL_ID": 10,
+        "QUANTITY": 1,
+        "PLANNING_REASON": "VENOM · DDMRP",
+    }]
+
+    engine.enrich_operational_bulk_rows(rows, catalogs, date(2026, 11, 29))
+
+    assert rows[0]["PLANNED_DATE"] == "03-12-2026"
+
+
+def test_venom_never_consolidates_with_another_engine_in_bulk():
+    base = {
+        "WAREHOUSE_SOURCE": 444,
+        "WAREHOUSE_DESTINATION": 100,
+        "RETAIL_ID": 10,
+        "ROUTE": "",
+        "DELIVERY_PRIORITY": "",
+        "STORAGE": "Room Temperature",
+        "OWNER_NAME": "",
+    }
+    rows = [
+        {**base, "QUANTITY": 5, "PLANNED_DATE": "30-11-2026", "PLANNING_REASON": "FOUNTAIN9 · NAKED ENGINE"},
+        {**base, "QUANTITY": 3, "PLANNED_DATE": "03-12-2026", "PLANNING_REASON": "VENOM · DDMRP"},
+    ]
+
+    consolidated = les_enfants_terribles.consolidate_bulk_rows(rows)
+
+    assert len(consolidated) == 2
+    assert {(row["QUANTITY"], row["PLANNED_DATE"]) for row in consolidated} == {
+        (5, "30-11-2026"),
+        (3, "03-12-2026"),
+    }
+    assert any("VENOM" in row["PLANNING_REASON"] for row in consolidated)
+
+
+def test_bulk_split_keeps_each_destination_whole(tmp_path):
+    bulk = tmp_path / "BulkCD_831.csv"
+    headers = ["WAREHOUSE_SOURCE", "WAREHOUSE_DESTINATION", "RETAIL_ID"]
+    rows = [
+        {"WAREHOUSE_SOURCE": "831", "WAREHOUSE_DESTINATION": "10", "RETAIL_ID": str(i)}
+        for i in range(6_000)
+    ] + [
+        {"WAREHOUSE_SOURCE": "831", "WAREHOUSE_DESTINATION": "20", "RETAIL_ID": str(i)}
+        for i in range(3_972)
+    ] + [
+        {"WAREHOUSE_SOURCE": "831", "WAREHOUSE_DESTINATION": "30", "RETAIL_ID": str(i)}
+        for i in range(3_451)
+    ]
+    engine.write_csv(bulk, rows, headers)
+
+    paths = les_enfants_terribles.split_bulk_csvs_by_destination([bulk])
+
+    assert [path.name for path in paths] == ["BulkCD_831.csv", "BulkCD_831_2.csv"]
+    with paths[0].open(newline="", encoding="utf-8-sig") as handle:
+        first = list(csv.DictReader(handle))
+    with paths[1].open(newline="", encoding="utf-8-sig") as handle:
+        second = list(csv.DictReader(handle))
+    assert len(first) == 9_972
+    assert len(second) == 3_451
+    assert {row["WAREHOUSE_DESTINATION"] for row in first} == {"10", "20"}
+    assert {row["WAREHOUSE_DESTINATION"] for row in second} == {"30"}
 
 
 def test_local_cedis_are_hard_limited_to_their_operational_city():

@@ -1,8 +1,8 @@
 """Les Enfants Terribles — módulo de planeación (UI y orquestación).
 
 Posición: ejecuta, en orden, Naked → Otacon → Solidus (AVL, Preventivo,
-Refuerzo, Cobertura sin Fountain9) → Shalashaska → Liquid → Venom → Kazuhira → partición
-OWNER → Insumos, con un presupuesto de tareas compartido. ENGINE_INFO es el
+Refuerzo, Cobertura sin Fountain9) → Shalashaska → Liquid → Kazuhira → partición
+OWNER → conciliación Venom → Insumos, con un presupuesto de tareas compartido. ENGINE_INFO es el
 registro de qué hace cada engine (lo usan pantalla y PDF).
 Entrada: Bulk de Fountain9, DATA_TRANSFERS y COPÉRNICO.
 Salida: zip con CSV de carga, Excel y PDF ejecutivo, más reportes en pantalla.
@@ -50,6 +50,9 @@ from reportlab.platypus import (
 )
 
 import modelo_abasto as engine
+from modules.planning_runtime import (
+    BoundedRunLog, deferred_download, phase, serialized_planning, set_workspace,
+)
 from engines.liquid_engine import (
     LIQUID_CUT,
     LIQUID_REASON,
@@ -74,6 +77,7 @@ from engines.venom_engine import (
     apply_venom_engine,
     empty_venom_summary,
 )
+from engines.venom_reconciliation import reconcile_venom_planning, refresh_execution_summaries
 from engines.mission_control import select_engine_rows
 from mother_base_theme import (
     inject_mother_base_theme,
@@ -488,6 +492,8 @@ BREAKDOWN_ORDER = (
     "OK PARCIAL - CORTE POR BLOQUEO REGIONAL",
     "CORTE POR FRECUENCIA DE ENVÍO",
     "OK PARCIAL - CORTE POR FRECUENCIA DE ENVÍO",
+    "CORTE POR RESTRICCIÓN DE STORAGE",
+    "OK PARCIAL - CORTE POR RESTRICCIÓN DE STORAGE",
     "CORTE POR COPÉRNICO",
     "OK PARCIAL - CORTE POR COPÉRNICO",
     "CORTE POR COPÉRNICO LOST",
@@ -542,7 +548,7 @@ PLANNING_REASON_COLUMN = "PLANNING_REASON"
 
 # Sello de versión (resultados, advertencias y run['build']). Subir en cada
 # entrega.
-APP_BUILD = "2026-10-07 · naked-otacon-v2"
+APP_BUILD = "2026-11-30 · lit-memory-hotfix-v3"
 
 # REGLA_DEMANDA de filas de cobertura, nunca de la necesidad original de
 # Fountain9; 'Requerido' las excluye.
@@ -2202,7 +2208,24 @@ def omit_unexecuted_manual_task_rows(result) -> None:
     ]
 
 
-@st.cache_data(ttl=300, show_spinner=False)
+@st.cache_resource(ttl=300, max_entries=1, show_spinner=False)
+def _fetch_public_database_cached(spreadsheet_id: str) -> bytes:
+    """Sólo bytes inmutables; compartirlos no comparte catálogos de una corrida."""
+    export_url = (
+        "https://docs.google.com/spreadsheets/d/"
+        f"{spreadsheet_id}/export?format=xlsx"
+    )
+    request = urllib.request.Request(export_url, headers={"User-Agent": "Mozilla/5.0 TransferPlanner/1.0"})
+    try:
+        with urllib.request.urlopen(request, timeout=300) as response:
+            workbook_bytes = response.read()
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as exc:
+        raise RuntimeError("No pude consultar la base de datos. Confirma el acceso de lectura del Google Sheet.") from exc
+    if not workbook_bytes or not zipfile.is_zipfile(io.BytesIO(workbook_bytes)):
+        raise RuntimeError("Google no devolvió un archivo Excel válido o la base está vacía.")
+    return workbook_bytes
+
+
 def fetch_public_database() -> bytes:
     """Exporta el Google Sheet público completo como XLSX y conserva 5 min de caché."""
     # Adaptador para Snowflake Workspaces: el entrypoint puede cargar una
@@ -2218,30 +2241,10 @@ def fetch_public_database() -> bytes:
             "(.streamlit/secrets.toml en local, o App settings → Secrets en "
             "Streamlit Community Cloud)."
         )
-    export_url = (
-        "https://docs.google.com/spreadsheets/d/"
-        f"{spreadsheet_id}/export?format=xlsx"
-    )
-    request = urllib.request.Request(
-        export_url,
-        headers={"User-Agent": "Mozilla/5.0 TransferPlanner/1.0"},
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=300) as response:
-            workbook_bytes = response.read()
-    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as exc:
-        raise RuntimeError(
-            "No pude consultar la base de datos. Confirma que el Google Sheet "
-            "siga configurado como 'Cualquier persona con el enlace: Lector'."
-        ) from exc
+    return _fetch_public_database_cached(spreadsheet_id)
 
-    if not workbook_bytes:
-        raise RuntimeError("Google devolvió una base de datos vacía.")
-    if not zipfile.is_zipfile(io.BytesIO(workbook_bytes)):
-        raise RuntimeError(
-            "Google no devolvió un archivo Excel válido. Revisa el acceso público."
-        )
-    return workbook_bytes
+
+fetch_public_database.clear = getattr(_fetch_public_database_cached, "clear", lambda: None)
 
 
 @st.cache_resource(
@@ -2370,9 +2373,11 @@ def load_venom_catalog_lookup(
 
 def load_avl_catalog_rows(
     database_path: Path,
+    *, include_list_type: bool = False,
 ) -> tuple[list[dict[str, Any]], list[str], dict[str, int]]:
     """Carga CATALOGO y documenta exactamente qué consumió el motor."""
     consolidated: dict[tuple[int, int], float] = {}
+    list_types: dict[tuple[int, int], str] = {}
     warnings: list[str] = []
     integrity = {
         "catalog_rows_read": 0,
@@ -2383,11 +2388,17 @@ def load_avl_catalog_rows(
     }
     workbook = openpyxl.load_workbook(database_path, read_only=True, data_only=True)
     try:
+        columns = ["WAREHOUSE_ID", "PRODUCT_ID", "ADU"]
+        if include_list_type:
+            _header, positions = engine.find_header_row(workbook["CATALOGO"], columns)
+            integrity["has_list_type"] = "LIST_TYPE" in positions
+            if integrity["has_list_type"]:
+                columns = [*columns, "LIST_TYPE"]
         for record in engine.iter_sheet_records(
             workbook,
             "CATALOGO",
             ["WAREHOUSE_ID", "PRODUCT_ID", "ADU"],
-            ["WAREHOUSE_ID", "PRODUCT_ID", "ADU"],
+            columns,
         ):
             integrity["catalog_rows_read"] += 1
             try:
@@ -2412,6 +2423,10 @@ def load_avl_catalog_rows(
                 continue
             integrity["catalog_rows_valid"] += 1
             key = (destination, sku)
+            if include_list_type and not list_types.get(key):
+                list_type = engine.clean_text(record.get("LIST_TYPE")).upper()
+                if list_type:
+                    list_types[key] = list_type
             if key in consolidated and not math.isclose(
                 consolidated[key], adu, abs_tol=1e-9
             ):
@@ -2439,6 +2454,10 @@ def load_avl_catalog_rows(
         for (destination, sku), adu in consolidated.items()
     ]
     integrity["catalog_unique_pairs"] = len(consolidated)
+    if include_list_type:
+        for row in rows:
+            row["adu"] = row["ADU"]
+            row["list_type"] = list_types.get((row["WAREHOUSE_DESTINATION"], row["RETAIL_ID"]), "")
     return rows, warnings, integrity
 
 
@@ -2629,7 +2648,7 @@ def _diagnose_uncovered_bucket_reason(
         ):
             per_origin_reasons.append(f"{source}: BLOQUEO REGIONAL")
             continue
-        if engine.is_schedule_blocked(catalogs, source, destination, sku):
+        if engine.is_delivery_blocked(catalogs, source, destination, sku):
             per_origin_reasons.append(f"{source}: BLOQUEO POR FRECUENCIA")
             continue
         if (destination, sku) in catalogs.route_cost_blocks:
@@ -2873,6 +2892,8 @@ def append_insumos_to_bulk_444(
     insumos_rows: list[dict[str, Any]],
     origins: tuple[int, ...],
     include_insumos: bool,
+    run_date: date | None = None,
+    default_m3_per_unit: float = engine.CONFIG.default_m3_per_unit,
 ) -> dict[str, Any]:
     """Anexa insumos limitados por stock ajustado del 444 y por su MOQ."""
     summary = {
@@ -2946,7 +2967,7 @@ def append_insumos_to_bulk_444(
         ):
             summary["lines_blocked_regional"] += 1
             continue
-        if engine.is_schedule_blocked(catalogs, 444, destination, sku):
+        if engine.is_delivery_blocked(catalogs, 444, destination, sku):
             summary["lines_blocked_schedule"] += 1
             continue
         selected_requested.append(row)
@@ -3088,6 +3109,12 @@ def append_insumos_to_bulk_444(
 
     for row in selected:
         row.setdefault("WAREHOUSE_SOURCE", 444)
+    engine.enrich_operational_bulk_rows(
+        selected,
+        catalogs,
+        run_date or datetime.now(ZoneInfo("America/Mexico_City")).date(),
+        default_m3_per_unit,
+    )
     engine.enrich_rows_with_product_info(selected, catalogs)
     engine.write_csv(
         bulk_path,
@@ -3125,13 +3152,15 @@ def append_insumos_to_bulk_444(
 
 
 def consolidate_bulk_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """El sistema operativo acepta una sola ruta origen-destino-SKU."""
-    grouped: dict[tuple[int, int, int], dict[str, Any]] = {}
+    """Consolida por engine, preservando Venom como transferencia separada."""
+    grouped: dict[tuple[int, int, int, bool], dict[str, Any]] = {}
     for row in rows:
+        is_venom = "VENOM" in str(row.get(PLANNING_REASON_COLUMN, "")).upper()
         key = (
             int(row["WAREHOUSE_SOURCE"]),
             int(row["WAREHOUSE_DESTINATION"]),
             int(row["RETAIL_ID"]),
+            is_venom,
         )
         existing = grouped.get(key)
         if existing is None:
@@ -3149,6 +3178,69 @@ def consolidate_bulk_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         }
         existing[PLANNING_REASON_COLUMN] = " + ".join(sorted(reasons))
     return [grouped[key] for key in sorted(grouped)]
+
+
+MAX_BULK_ROWS_PER_FILE = 10_000
+
+
+def split_bulk_csvs_by_destination(
+    local_files: list[Path],
+    max_rows: int = MAX_BULK_ROWS_PER_FILE,
+) -> list[Path]:
+    """Parte Bulks grandes sin dividir nunca las líneas de una tienda destino.
+
+    Los renglones ya vienen consolidados y ordenados por destino. Aun así, se
+    reagrupan explícitamente para que la regla sea segura si cambia el orden de
+    salida. Una tienda con más de ``max_rows`` queda íntegra en su propio
+    archivo: conservar el destino completo prevalece sobre el límite.
+    """
+    if max_rows <= 0:
+        raise ValueError("max_rows debe ser mayor que cero.")
+
+    bulk_pattern = re.compile(r"BulkCD_(\d+)(?:_(.+))?\.csv", re.IGNORECASE)
+    output_files: list[Path] = []
+    for path in local_files:
+        match = bulk_pattern.fullmatch(path.name)
+        if match is None:
+            output_files.append(path)
+            continue
+
+        with path.open("r", encoding="utf-8-sig", newline="") as handle:
+            reader = csv.DictReader(handle)
+            headers = list(reader.fieldnames or [])
+            rows = list(reader)
+        if not rows or len(rows) <= max_rows:
+            output_files.append(path)
+            continue
+
+        by_destination: dict[str, list[dict[str, Any]]] = {}
+        for row in rows:
+            destination = str(row.get("WAREHOUSE_DESTINATION", "")).strip()
+            by_destination.setdefault(destination, []).append(row)
+
+        chunks: list[list[dict[str, Any]]] = []
+        current: list[dict[str, Any]] = []
+        for destination_rows in by_destination.values():
+            if current and len(current) + len(destination_rows) > max_rows:
+                chunks.append(current)
+                current = []
+            current.extend(destination_rows)
+        if current:
+            chunks.append(current)
+
+        stem = path.stem
+        for index, chunk in enumerate(chunks, start=1):
+            chunk_path = path if index == 1 else path.with_name(f"{stem}_{index}.csv")
+            engine.write_csv(chunk_path, chunk, headers)
+            output_files.append(chunk_path)
+        if len(chunks) > 1:
+            # El primer segmento conserva el nombre base para no romper los
+            # consumidores que esperan BulkCD_<origen>.csv.
+            print(
+                f"Bulk {path.name}: {len(rows):,} líneas divididas en "
+                f"{len(chunks):,} archivos por WAREHOUSE_DESTINATION."
+            )
+    return output_files
 
 
 
@@ -3306,9 +3398,9 @@ def ordered_breakdown_rows(
 # TIPO_DE_CORTE que NO aparezca aquí se le atribuye a la pasada base
 # Naked/Solidus (la cascada principal de plan_transfers).
 # --- Registro de engines (orden real de ejecución) -------------------------
-# Naked → Otacon → Solidus → Shalashaska → Liquid → Venom → Kazuhira.
+# Naked → Otacon → Solidus → Shalashaska → Liquid → Kazuhira → cierre Venom.
 ENGINE_ORDER = (
-    "Naked", "Otacon", "Solidus", "Shalashaska", "Liquid", "Venom", "Kazuhira", "Insumos",
+    "Naked", "Otacon", "Solidus", "Shalashaska", "Liquid", "Kazuhira", "Venom", "Insumos",
 )
 NO_COVERAGE = "—"
 COVERAGE_FOUNTAIN9 = "Fountain9"
@@ -3434,9 +3526,9 @@ ENGINE_INFO: dict[str, dict[str, Any]] = {
         ),
     },
     "Venom": {
-        "stage": "Etapa 6",
+        "stage": "Etapa 7",
         "role": "Recompone buffers DDMRP sobre lo ya planeado.",
-        "position": "Después de Liquid, antes de Kazuhira.",
+        "position": "Cierre sobre todos los engines normales y OWNER, antes de generar archivos.",
         "card": (
             "Recompone buffers DDMRP sobre lo ya planeado: si la posición neta cae bajo "
             "el disparador, pide hasta el techo verde. Configuras LTF, VF, ciclo de "
@@ -3451,9 +3543,9 @@ ENGINE_INFO: dict[str, dict[str, Any]] = {
         ),
     },
     "Kazuhira": {
-        "stage": "Etapa 7",
+        "stage": "Etapa 6",
         "role": "Garantía final: cubre todo quiebre que aún sea posible resolver.",
-        "position": "Última pasada, antes de la partición OWNER. Solo Big Boss.",
+        "position": "Última pasada normal, antes de OWNER y del cierre Venom. Solo Big Boss.",
         "card": (
             "Última red de seguridad: cubre todo quiebre posible de las tiendas que se "
             "planean hoy, venga o no de Fountain9. Lo que no cubre queda declarado con "
@@ -3481,6 +3573,8 @@ ENGINE_INFO: dict[str, dict[str, Any]] = {
 
 def attribute_row(row: dict[str, Any]) -> tuple[str, str]:
     """(engine, cobertura) que generó esta fila de BASE_TRANSFERS."""
+    if row.get("RECONCILIATION_ENGINE"):
+        return row["RECONCILIATION_ENGINE"], row["RECONCILIATION_COVERAGE"]
     tipo = str(row.get("TIPO_DE_CORTE", ""))
     hit = ENGINE_COVERAGE_BY_CUT.get(tipo)
     if hit is not None:
@@ -3493,6 +3587,8 @@ def attribute_row(row: dict[str, Any]) -> tuple[str, str]:
             return ("Kazuhira", NO_COVERAGE)
         return (SWEEP_ONLY_ENGINE, NO_COVERAGE)
     if rule == "FOUNTAIN9_DOI":
+        return ("Naked", COVERAGE_FOUNTAIN9)
+    if rule == "PILOTO_F9_CANTIDAD_CODEC":
         return ("Naked", COVERAGE_FOUNTAIN9)
     if rule == "OTACON_F9_PROTEGIDO":
         return ("Otacon", COVERAGE_FOUNTAIN9)
@@ -3595,9 +3691,10 @@ def build_engine_summary_rows(
         key = ENGINE_COVERAGE_BY_REASON.get(
             str(line.get(PLANNING_REASON_COLUMN, "")), ("Naked", COVERAGE_FOUNTAIN9)
         )
-        task_key = tuple(line.get(c) for c in ("WAREHOUSE_SOURCE", "WAREHOUSE_DESTINATION", "RETAIL_ID", "OWNER_NAME"))
-        if task_key[:3] == (None, None, None):
+        if all(line.get(c) is None for c in ("WAREHOUSE_SOURCE", "WAREHOUSE_DESTINATION", "RETAIL_ID")):
             task_key = ("fixture", index)
+        else:
+            task_key = engine.operational_task_key(line)
         if task_key not in seen_task_keys:
             tasks[key] += 1
             seen_task_keys.add(task_key)
@@ -4237,9 +4334,14 @@ def build_fountain9_comparison_report(
     result,
     catalogs,
     consolidated: dict[tuple[int, int], dict[str, Any]],
+    swa_report: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Compara 'Allocation (DOI Based)' de Fountain9 contra Mother Base en tres
-    bloques: mismo alcance, adicional (fuera del alcance de Fountain9) y total.
+    """Compara la instrucción DOI de Fountain9 con Mother Base.
+
+    Conserva el diagnóstico de universo común, pero expone por separado el
+    resultado ejecutivo de Mother Base sobre *todo* el catálogo. De esta forma
+    no se etiqueta erróneamente como ``total`` a una métrica limitada a las
+    filas que Fountain9 sí entregó en el Bulk.
     """
     universe = [
         (key, record)
@@ -4341,12 +4443,23 @@ def build_fountain9_comparison_report(
         "tareas": mother_base_mismo_alcance["tareas"] + mother_base_adicional["tareas"],
         "swa_ganado": round(mb_swa_ganado_mismo_alcance + mb_swa_ganado_adicional, 4),
     }
+    # La métrica global de Mother Base es exactamente la misma que encabeza el
+    # tablero SWA: todo quiebre del catálogo, sin limitarse a las filas que F9
+    # incluyó en su archivo. Es el resultado real de la corrida.
+    mother_base_global_swa = round(
+        float((swa_report or {}).get("swa_ganado", mother_base_total["swa_ganado"]) or 0.0),
+        4,
+    )
 
     return {
         "enabled": True,
         "universo_total": len(universe),
         "mother_base_adicional": mother_base_adicional,
         "mother_base_total": mother_base_total,
+        "mother_base_global_swa": mother_base_global_swa,
+        "swa_incremental_vs_fountain9": round(
+            mother_base_global_swa - f9_swa_ganado, 4
+        ),
         "fountain9": {
             "productos": len(f9_productos),
             "tiendas": len(f9_tiendas),
@@ -5077,6 +5190,10 @@ def apply_reporting_labels(result) -> None:
             "OK PARCIAL - BLOQUEO POR FRECUENCIA": (
                 "OK PARCIAL - CORTE POR FRECUENCIA DE ENVÍO"
             ),
+            "BLOQUEO POR STORAGE": "CORTE POR RESTRICCIÓN DE STORAGE",
+            "OK PARCIAL - BLOQUEO POR STORAGE": (
+                "OK PARCIAL - CORTE POR RESTRICCIÓN DE STORAGE"
+            ),
         }
         current_cut = row.get("TIPO_DE_CORTE")
         if current_cut == "OK":
@@ -5224,7 +5341,7 @@ def schedule_block_summary(result, catalogs) -> dict[str, Any]:
     return summary
 
 
-def build_golden_analytics(result) -> dict[str, Any]:
+def build_golden_analytics(result, detail_limit: int | None = None) -> dict[str, Any]:
     """Construye el reporte de Infaltables, Golden y Anchor por tienda-SKU."""
     golden_rows = [
         row
@@ -5266,6 +5383,9 @@ def build_golden_analytics(result) -> dict[str, Any]:
         }
     )
     detail_rows: list[dict[str, Any]] = []
+    def detail_order(row):
+        return ({"INFALTABLE": 0, "GOLDEN": 1, "ANCHOR": 2}.get(row["TIPO"], 9),
+                -row["FALTANTE"], row["CIUDAD"], row["TIENDA"], row["SKU"])
     for row in golden_rows:
         city = row.get("CITY") or "SIN CIUDAD"
         destination = int(row["WAREHOUSE_DESTINATION"])
@@ -5328,6 +5448,9 @@ def build_golden_analytics(result) -> dict[str, Any]:
                 "BREAKDOWN": row.get("TIPO_DE_CORTE", ""),
             }
         )
+        if detail_limit is not None and len(detail_rows) > max(detail_limit * 2, 1):
+            detail_rows.sort(key=detail_order)
+            del detail_rows[detail_limit:]
 
     city_rows = [
         {
@@ -5370,15 +5493,9 @@ def build_golden_analytics(result) -> dict[str, Any]:
         }
         for source, data in sorted(origin_data.items())
     ]
-    detail_rows.sort(
-        key=lambda row: (
-            {"INFALTABLE": 0, "GOLDEN": 1, "ANCHOR": 2}.get(row["TIPO"], 9),
-            -row["FALTANTE"],
-            row["CIUDAD"],
-            row["TIENDA"],
-            row["SKU"],
-        )
-    )
+    detail_rows.sort(key=detail_order)
+    if detail_limit is not None:
+        del detail_rows[detail_limit:]
     type_rows = [
         {
             "TIPO": product_type,
@@ -6158,7 +6275,7 @@ def apply_avl_fill(
                 city_norm,
                 is_golden,
             )
-            schedule_block = engine.is_schedule_blocked(catalogs, source, destination, sku)
+            schedule_block = engine.is_delivery_blocked(catalogs, source, destination, sku)
             regional_blocks[source] = regional_block
             schedule_blocks[source] = schedule_block
             if regional_block or schedule_block:
@@ -6184,7 +6301,7 @@ def apply_avl_fill(
                 city_norm,
                 is_golden,
             )
-            schedule_blocks[source] = engine.is_schedule_blocked(
+            schedule_blocks[source] = engine.is_delivery_blocked(
                 catalogs, source, destination, sku
             )
 
@@ -6467,7 +6584,7 @@ def apply_avl_fill(
                     f"STOCK_REMANENTE_{source}": stock_remaining[(source, sku)],
                 }
             )
-        result.base_rows.append(report_row)
+        result.base_rows.append(engine.compact_report_keys(report_row))
         base_row_by_key[(destination, sku)] = report_row
         next_order += 1
         summary["cases_sent"] += 1
@@ -6516,6 +6633,7 @@ def write_executive_pdf(
     input_consolidation: dict[str, Any],
     outliers_f9: dict[str, Any],
     fountain9_audit: list[dict[str, Any]] | None = None,
+    fountain9_audit_totals: dict[str, int] | None = None,
 ) -> None:
     """Genera un reporte PDF ejecutivo, legible y listo para compartir."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -7171,7 +7289,7 @@ def write_executive_pdf(
         author="Mother Base Supply Command",
         subject="Planeación ejecutiva de abasto y transferencias",
     )
-    if fountain9_audit:
+    if fountain9_audit or fountain9_audit_totals:
         story.append(PageBreak())
         story.append(Paragraph("Fountain9 DOI: cumplimiento y recuperación", title_style))
         data = [["Métrica", "Unidades"]]
@@ -7182,11 +7300,13 @@ def write_executive_pdf(
             ("Cobertura final de DOI", "COBERTURA_FINAL_MB"),
             ("Faltante final", "FALTANTE_FINAL"),
         ):
-            data.append([label, str(sum(row[column] for row in fountain9_audit))])
+            total = fountain9_audit_totals[column] if fountain9_audit_totals is not None else sum(row[column] for row in fountain9_audit)
+            data.append([label, str(total)])
         story.append(Table(data, colWidths=[300, 100]))
     document.build(story, onFirstPage=decorate_page, onLaterPages=decorate_page)
 
 
+@serialized_planning
 def execute_planning(
     uploaded_copernico,
     uploaded_plans,
@@ -7195,6 +7315,7 @@ def execute_planning(
     max_tasks: int,
     run_date,
     blocked_cities: tuple[str, ...] = (),
+    blocked_storages_by_store: dict[int, Iterable[str]] | None = None,
     include_insumos: bool = True,
     include_avl_fill: bool = False,
     avl_doh: float = 3.0,
@@ -7283,11 +7404,11 @@ def execute_planning(
     # permanecer en session_state mientras se construye la siguiente corrida.
     # Liberarlo antes de abrir el XLSX evita que dos planeaciones convivan en
     # memoria durante el pico de carga.
-    st.session_state.pop("last_run", None)
+    # El decorador libera la vista anterior, pero conserva sus archivos y
+    # checkpoint hasta completar esta corrida. No borrar entregables al iniciar.
     gc.collect()
-    clear_previous_workspace()
     workspace = Path(tempfile.mkdtemp(prefix="transfer_planner_"))
-    st.session_state["last_workspace"] = str(workspace)
+    set_workspace(workspace)
     input_dir = workspace / "input"
     data_path = input_dir / "DATA_TRANSFERS.xlsx"
     canonical_plan_path = input_dir / (
@@ -7344,13 +7465,15 @@ def execute_planning(
         local_work_dir=str(workspace / "engine"),
     )
 
-    captured = io.StringIO()
+    captured = BoundedRunLog()
     with redirect_stdout(captured):
+        phase("catalogs.load.start", guard=True)
         catalogs = engine.load_catalogs(
             data_path,
             config,
             copernico_csv_path=copernico_paths,
         )
+        phase("catalogs.load.done", stock_pairs=len(catalogs.stock_base), stores=len(catalogs.stores))
         if prioritize_chedraui_origins and prioritized_chedraui_origins:
             catalogs.warnings.append(
                 "Prioridad Chedraui activa: todos los engines consumen primero "
@@ -7366,6 +7489,30 @@ def execute_planning(
             apply_origin_storage_override
         )
         catalogs.schedule_block_enabled = bool(block_off_schedule_shipments)
+        catalogs.blocked_storages_by_destination = {
+            int(destination): frozenset(
+                engine.clean_text(storage).casefold()
+                for storage in storages
+                if engine.clean_text(storage)
+            )
+            for destination, storages in (blocked_storages_by_store or {}).items()
+            if storages
+        }
+        if catalogs.blocked_storages_by_destination:
+            blocked_store_count = len(catalogs.blocked_storages_by_destination)
+            blocked_storage_names = sorted(
+                {
+                    storage.title()
+                    for storages in catalogs.blocked_storages_by_destination.values()
+                    for storage in storages
+                }
+            )
+            catalogs.warnings.append(
+                "Bloqueo de storage CODEC activo para "
+                f"{blocked_store_count:,} tienda(s): "
+                + ", ".join(blocked_storage_names)
+                + "."
+            )
         catalogs.regional_block_enabled = bool(enable_regional_block_rule)
         if not catalogs.regional_block_enabled:
             catalogs.warnings.append(
@@ -7606,6 +7753,102 @@ def execute_planning(
             catalogs,
             config.origin_warehouses,
         )
+        catalog_fill_rows_cache: list[dict[str, Any]] | None = None
+        catalog_integrity_cache: dict[str, int] | None = None
+
+        def ensure_catalog_rows() -> list[dict[str, Any]]:
+            """CATALOGO se carga UNA sola vez por corrida y se reutiliza en
+            AVL/Preventivo/Refuerzo, Kazuhira, el barrido, el chequeo de
+            salud y SWA. Antes cada uno cargaba su propia copia completa y
+            todas seguían vivas hasta el final de la función: con un
+            catálogo grande eso multiplica memoria y tiempo."""
+            nonlocal catalog_fill_rows_cache, catalog_integrity_cache
+            if catalog_fill_rows_cache is None:
+                phase("catalogo.normalize.start", guard=True)
+                loaded_rows, loaded_warnings, loaded_integrity = load_avl_catalog_rows(
+                    data_path, include_list_type=True
+                )
+                catalogs.warnings.extend(loaded_warnings)
+                catalog_fill_rows_cache = loaded_rows
+                catalog_integrity_cache = loaded_integrity
+                phase("catalogo.normalize.done", unique_pairs=len(loaded_rows))
+            return catalog_fill_rows_cache
+
+        # Sólo prepara parámetros. NO reserva tareas ni stock antes de planear.
+        # El cierre normal/Venom ocurre después de todos los engines normales.
+        venom_options = None
+        if include_venom_engine:
+            effective_venom_origins = tuple(source for source in venom_origins if source in origins)
+            effective_venom_destinations = tuple(
+                destination for destination in venom_destinations
+                if destination not in engine_blocked_store_ids
+            )
+            if (
+                effective_venom_origins and effective_venom_destinations
+                and (venom_section_types or any((venom_manual_skus_by_origin or {}).values()))
+            ):
+                manual_venom_skus = set().union(*(
+                    set((venom_manual_skus_by_origin or {}).get(source, ()))
+                    for source in effective_venom_origins
+                ))
+                selected_venom_pairs = set()
+                if not venom_only_manual_skus:
+                    for section, attribute in (("IS_GOLDEN", "golden_products"),
+                                               ("IS_INFALTABLE", "infaltable_products"),
+                                               ("IS_ANCHOR", "anchor_products"), ("IS_KVI", "kvi_products")):
+                        if section in venom_section_types:
+                            selected_venom_pairs.update(pair for pair in getattr(catalogs, attribute)
+                                                        if pair[0] in effective_venom_destinations)
+                venom_destination_set = set(effective_venom_destinations)
+                # Los valores son referencias a las MISMAS filas normalizadas;
+                # no construir otro dict de ADU para todo CATALOGO.
+                venom_catalog_lookup = {
+                    (row["WAREHOUSE_DESTINATION"], row["RETAIL_ID"]): row
+                    for row in ensure_catalog_rows()
+                    if row["WAREHOUSE_DESTINATION"] in venom_destination_set
+                    and (row["RETAIL_ID"] in manual_venom_skus
+                         or (row["WAREHOUSE_DESTINATION"], row["RETAIL_ID"]) in selected_venom_pairs
+                         or (not venom_only_manual_skus and "BL" in venom_section_types and row.get("list_type") == "BL"))
+                }
+                if not catalog_integrity_cache.get("has_list_type"):
+                    catalogs.warnings.append(
+                        "Venom Engine: CATALOGO no tiene columna LIST_TYPE; ningún "
+                        "producto calificará como BL (el resto de tipos de sección no se "
+                        "ve afectado)."
+                    )
+                del selected_venom_pairs
+                phase("venom.lookup.ready", selected_pairs=len(venom_catalog_lookup))
+                venom_options = dict(
+                    venom_origins=effective_venom_origins,
+                    venom_destinations=effective_venom_destinations,
+                    section_types=set(venom_section_types),
+                    lead_time_days=float(venom_lead_time_days),
+                    consider_current_planning=venom_consider_current_planning,
+                    catalog_lookup=venom_catalog_lookup,
+                    closed_or_excluded_store_ids=engine_blocked_store_ids,
+                    blocked_cities=blocked_cities,
+                    reason_column=PLANNING_REASON_COLUMN,
+                    ltf=float(venom_ltf),
+                    vf=float(venom_vf),
+                    min_green_units=venom_min_green_units,
+                    order_cycle_days=float(venom_order_cycle_days),
+                    trigger_zone=venom_trigger_zone,
+                    subtract_lead_time_demand=venom_subtract_lead_time_demand,
+                    consider_incoming=venom_consider_incoming,
+                    shipping_multiple=int(venom_shipping_multiple),
+                    cap_to_store_capacity=venom_cap_to_store_capacity,
+                    manual_skus_by_origin={
+                        int(source): set(skus) - excluded_sku_set
+                        for source, skus in (venom_manual_skus_by_origin or {}).items()
+                    },
+                    only_manual_skus=venom_only_manual_skus,
+                )
+            if kazuhira_ignore_task_budget:
+                kazuhira_ignore_task_budget = False
+                catalogs.warnings.append(
+                    "Venom activo: se desactivó el bypass de tareas de Kazuhira "
+                    "para respetar el máximo global declarado."
+                )
         # 1) La cantidad DOI de Fountain9 se protege antes de cualquier
         # ampliación. Con Naked activo se etiqueta como Naked; con Naked
         # apagado, Otacon conserva exactamente esa primera pasada y únicamente
@@ -7635,6 +7878,7 @@ def execute_planning(
             daily_plan_rows,
             pilot_store_ids,
         )
+        phase("engine.naked.start", guard=True)
         naked_result = engine.plan_transfers(
             naked_rows + pilot_fountain9_rows, catalogs, config
         )
@@ -7694,11 +7938,13 @@ def execute_planning(
 
         engine_plan_rows = [row for row in engine_plan_rows if row["FORCED_TARGET"] > 0 or
                             not naked_executed.get((row["WAREHOUSE_DESTINATION"], row["RETAIL_ID"]))]
+        phase("engine.otacon.start", guard=True, tasks=naked_result.tasks_used)
         result = engine.plan_transfers(
             engine_plan_rows, catalogs, config, initial_result=naked_result
         )
         for allocation in result.allocation_rows[len(naked_result.allocation_rows):]:
             allocation[PLANNING_REASON_COLUMN] = PLANNING_REASON_OTACON
+        phase("engine.otacon.done", tasks=result.tasks_used, base_rows=len(result.base_rows))
         result.warnings.extend(plan_read.warnings)
         fountain_recommended_keys = {
             (row["WAREHOUSE_DESTINATION"], row["RETAIL_ID"])
@@ -7747,24 +7993,6 @@ def execute_planning(
             )
 
         store_shares_cache: dict[int, float] | None = None
-        catalog_fill_rows_cache: list[dict[str, Any]] | None = None
-        catalog_integrity_cache: dict[str, int] | None = None
-
-        def ensure_catalog_rows() -> list[dict[str, Any]]:
-            """CATALOGO se carga UNA sola vez por corrida y se reutiliza en
-            AVL/Preventivo/Refuerzo, Kazuhira, el barrido, el chequeo de
-            salud y SWA. Antes cada uno cargaba su propia copia completa y
-            todas seguían vivas hasta el final de la función: con un
-            catálogo grande eso multiplica memoria y tiempo."""
-            nonlocal catalog_fill_rows_cache, catalog_integrity_cache
-            if catalog_fill_rows_cache is None:
-                loaded_rows, loaded_warnings, loaded_integrity = load_avl_catalog_rows(
-                    data_path
-                )
-                result.warnings.extend(loaded_warnings)
-                catalog_fill_rows_cache = loaded_rows
-                catalog_integrity_cache = loaded_integrity
-            return catalog_fill_rows_cache
         shalashaska_summary = empty_shalashaska_summary(
             include_shalashaska_engine
         )
@@ -7800,6 +8028,7 @@ def execute_planning(
             ]
 
         avl_summary = empty_avl_summary(include_avl_fill, avl_doh)
+        phase("engine.solidus.start", guard=True, enabled=include_solidus_engine)
         if include_avl_fill:
             avl_summary = apply_avl_fill(
                 result,
@@ -7916,6 +8145,7 @@ def execute_planning(
         # Shalashaska corre después de Solidus: puede evacuar merma hacia las
         # tiendas que están planeadas hoy, aunque no lleven ese mismo SKU ni
         # tengan una transferencia previa desde el origen de la merma.
+        phase("engine.shalashaska.start", guard=True, enabled=include_shalashaska_engine)
         if include_shalashaska_engine:
             shalashaska_extra_city_set = {
                 engine.normalize_city(city) for city in shalashaska_extra_cities
@@ -7980,6 +8210,7 @@ def execute_planning(
         attach_consolidated_input_to_result(result, consolidated_input)
         omit_unexecuted_manual_task_rows(result)
         liquid_summary = empty_liquid_summary(include_liquid_engine)
+        phase("engine.liquid.start", guard=True, enabled=include_liquid_engine)
         if include_liquid_engine:
             store_shares = store_shares_cache or load_store_shares(data_path)
             liquid_summary = apply_liquid_engine(
@@ -8038,81 +8269,11 @@ def execute_planning(
                     f"{liquid_summary['skipped_task_limit']:,} sin presupuesto de "
                     "tareas restante."
                 )
-        venom_summary = empty_venom_summary(include_venom_engine)
-        if include_venom_engine:
-            venom_catalog_lookup, venom_catalog_warnings = load_venom_catalog_lookup(
-                data_path
-            )
-            catalogs.warnings.extend(venom_catalog_warnings)
-            effective_venom_origins = tuple(
-                source for source in venom_origins if source in origins
-            )
-            effective_venom_destinations = tuple(
-                destination
-                for destination in venom_destinations
-                if destination not in engine_blocked_store_ids
-            )
-            if not effective_venom_origins:
-                result.warnings.append(
-                    "Venom Engine: activo, pero sin orígenes válidos "
-                    "seleccionados (deben estar entre los orígenes de CODEC). "
-                    "No se generaron líneas."
-                )
-            elif not effective_venom_destinations:
-                result.warnings.append(
-                    "Venom Engine: activo, pero ninguna tienda destino "
-                    "seleccionada quedó disponible (revisa exclusiones y "
-                    "ciudades bloqueadas). No se generaron líneas."
-                )
-            elif not venom_section_types and not any(
-                (venom_manual_skus_by_origin or {}).values()
-            ):
-                result.warnings.append(
-                    "Venom Engine: activo, pero no se seleccionó ningún tipo "
-                    "de sección ni SKUs específicos. No se generaron líneas."
-                )
-            else:
-                venom_summary = apply_venom_engine(
-                    result,
-                    catalogs,
-                    config,
-                    venom_origins=effective_venom_origins,
-                    venom_destinations=effective_venom_destinations,
-                    section_types=set(venom_section_types),
-                    lead_time_days=float(venom_lead_time_days),
-                    consider_current_planning=venom_consider_current_planning,
-                    catalog_lookup=venom_catalog_lookup,
-                    closed_or_excluded_store_ids=engine_blocked_store_ids,
-                    blocked_cities=blocked_cities,
-                    reason_column=PLANNING_REASON_COLUMN,
-                    ltf=float(venom_ltf),
-                    vf=float(venom_vf),
-                    min_green_units=venom_min_green_units,
-                    order_cycle_days=float(venom_order_cycle_days),
-                    trigger_zone=venom_trigger_zone,
-                    subtract_lead_time_demand=venom_subtract_lead_time_demand,
-                    consider_incoming=venom_consider_incoming,
-                    shipping_multiple=int(venom_shipping_multiple),
-                    cap_to_store_capacity=venom_cap_to_store_capacity,
-                    manual_skus_by_origin={
-                        int(source): set(skus) - excluded_sku_set
-                        for source, skus in (venom_manual_skus_by_origin or {}).items()
-                    },
-                    only_manual_skus=venom_only_manual_skus,
-                )
-                result.warnings.append(
-                    "Venom Engine (DDMRP post-planeación, lead time "
-                    f"{venom_lead_time_days:g}d): "
-                    f"{venom_summary['lines_sent_ddmrp']:,} líneas DDMRP y "
-                    f"{venom_summary['lines_sent_oowl']:,} líneas OOWL; "
-                    f"{venom_summary['units_sent']:,} unidades adicionales en "
-                    f"{venom_summary['tasks_added']:,} tareas nuevas del "
-                    "presupuesto compartido."
-                )
 
         kazuhira_skip_reasons: dict[tuple[int, int], str] = {}
         kazuhira_summary = empty_avl_summary(include_kazuhira_engine, 1.0)
         kazuhira_summary["mode"] = "kazuhira"
+        phase("engine.kazuhira.start", guard=True, enabled=include_kazuhira_engine)
         if include_kazuhira_engine:
             # Independiente de los 4 toggles de Solidus: puede estar
             # activo aunque todos ellos estén apagados, así que el
@@ -8249,94 +8410,91 @@ def execute_planning(
                 + ")."
             )
 
+        if include_venom_engine and venom_options is not None:
+            for row in result.base_rows:
+                row["RECONCILIATION_ENGINE"], row["RECONCILIATION_COVERAGE"] = attribute_row(row)
+        phase("owner.partition.start", guard=True)
         owner_summary = engine.apply_owner_inventory_partition(
             result,
             catalogs,
             config,
         )
-        health_check_catalog_rows = ensure_catalog_rows()
-        golden_health_check = build_golden_infaltable_anchor_health_check(
-            result,
-            catalogs,
-            special_doh_target,
-            health_check_catalog_rows,
-            targets_by_bucket=effective_special_targets or None,
-        )
-        if golden_health_check["below_target"]:
-            affected = len(golden_health_check["below_target"])
-            result.warnings.append(
-                "Check de salud del Refuerzo (Infaltable/Golden/Anchor/KVI): "
-                f"{affected:,} tienda-SKU terminaron esta corrida por debajo "
-                f"de su DOH objetivo (de {golden_health_check['checked']:,} "
-                "evaluadas). Es probable que un engine posterior al Refuerzo "
-                "(Shalashaska, Liquid o Venom) haya consumido stock del mismo "
-                "origen después de que se les aseguró su cobertura. Revisa el "
-                "detalle antes de entregar esta planeación."
+        venom_summary = empty_venom_summary(include_venom_engine)
+        if include_venom_engine and venom_options is not None:
+            phase("engine.venom.start", guard=True, tasks=result.tasks_used)
+            print("Conciliando planeación final con Venom (ajuste incremental acotado)…")
+            venom_summary = reconcile_venom_planning(
+                result, catalogs, config,
+                base_attribution=attribute_row,
+                allocation_attribution=lambda row: ENGINE_COVERAGE_BY_REASON.get(
+                    str(row.get(PLANNING_REASON_COLUMN, "")), ("Otacon", COVERAGE_FOUNTAIN9)
+                ),
+                **venom_options,
             )
-
-        golden_universe_report = build_bucket_universe_report(
-            catalogs.golden_products,
-            result,
-            catalogs,
-            config,
-            closed_store_ids,
-            blocked_cities,
-            health_check_catalog_rows,
-            target_doh=effective_special_targets.get(
-                "GOLDEN", GOLDEN_INFALTABLE_ANCHOR_RISK_DOH
-            ),
-        )
-        infaltable_universe_report = build_bucket_universe_report(
-            catalogs.infaltable_products,
-            result,
-            catalogs,
-            config,
-            closed_store_ids,
-            blocked_cities,
-            health_check_catalog_rows,
-            target_doh=effective_special_targets.get(
-                "INFALTABLE", GOLDEN_INFALTABLE_ANCHOR_RISK_DOH
-            ),
-        )
-        anchor_universe_report = build_bucket_universe_report(
-            catalogs.anchor_products,
-            result,
-            catalogs,
-            config,
-            closed_store_ids,
-            blocked_cities,
-            health_check_catalog_rows,
-            target_doh=effective_special_targets.get(
-                "ANCHOR", GOLDEN_INFALTABLE_ANCHOR_RISK_DOH
-            ),
-        )
-        kvi_universe_report = build_bucket_universe_report(
-            catalogs.kvi_products if "KVI" in effective_special_targets else set(),
-            result,
-            catalogs,
-            config,
-            closed_store_ids,
-            blocked_cities,
-            health_check_catalog_rows,
-            target_doh=effective_special_targets.get("KVI", GOLDEN_INFALTABLE_ANCHOR_RISK_DOH),
-        )
-        for bucket_label, bucket_report in (
-            ("KVI", kvi_universe_report),
-            ("Golden", golden_universe_report),
-            ("Infaltable", infaltable_universe_report),
-            ("Anchor", anchor_universe_report),
-        ):
-            if bucket_report["enabled"] and bucket_report["summary"]["no_cubierto"]:
-                result.warnings.append(
-                    f"Universo {bucket_label}: "
-                    f"{bucket_report['summary']['no_cubierto']:,} de "
-                    f"{bucket_report['universe_size']:,} tienda-SKU siguen sin "
-                    f"cubrirse por debajo de {bucket_report['target_doh']:g} DOH. "
-                    "Ver el reporte de universo completo para el motivo "
-                    "detallado de cada caso."
+            refresh_execution_summaries(
+                result, catalogs, config,
+                {("Solidus", COVERAGE_AVL): avl_summary,
+                 ("Solidus", COVERAGE_PREVENTIVE): preventive_summary,
+                 ("Solidus", COVERAGE_SPECIAL_DOH): special_doh_summary,
+                 ("Solidus", COVERAGE_NO_FOUNTAIN9): no_fountain9_summary,
+                 ("Shalashaska", NO_COVERAGE): shalashaska_summary,
+                 ("Liquid", NO_COVERAGE): liquid_summary,
+                 ("Kazuhira", NO_COVERAGE): kazuhira_summary},
+                attribute_row,
+                lambda row: ENGINE_COVERAGE_BY_REASON.get(
+                    str(row.get(PLANNING_REASON_COLUMN, "")), ("Otacon", COVERAGE_FOUNTAIN9)
+                ),
+            )
+            phase("engine.venom.done", tasks=result.tasks_used)
+            print(
+                f"Cierre Venom: {venom_summary['normal_tasks_final']:,} normales + "
+                f"{venom_summary['tasks_added']:,} Venom = {result.tasks_used:,} / "
+                f"{config.max_tasks:,} tareas; ajuste: "
+                f"{venom_summary['reconciliation_seconds']:.2f}s."
+            )
+        elif include_venom_engine:
+            result.warnings.append(
+                "Venom activo sin universo válido: revisa orígenes, destinos, "
+                "secciones/SKUs y exclusiones. No se reservaron ni recortaron tareas."
+            )
+        if include_venom_engine:
+            # Venom cuenta como otra tarea aunque coincida origen/destino/SKU
+            # con el pedido normal; OWNER tampoco debe colapsar ambas fechas.
+            actual_venom_tasks = len({
+                engine.operational_task_key(row)
+                for row in result.allocation_rows
+                if "VENOM" in str(row.get(PLANNING_REASON_COLUMN, "")).upper()
+                and int(row.get("QUANTITY", 0)) > 0
+            })
+            venom_summary.update(
+                tasks_added=actual_venom_tasks,
+                global_task_limit=config.max_tasks,
+            )
+            if result.tasks_used > config.max_tasks:
+                raise RuntimeError(
+                    "Presupuesto global de tareas excedido: "
+                    f"{result.tasks_used:,} > {config.max_tasks:,}, incluido Venom."
                 )
+            result.warnings.append(
+                f"Presupuesto compartido: {result.tasks_used - actual_venom_tasks:,} "
+                f"tareas normales + {actual_venom_tasks:,} Venom = "
+                f"{result.tasks_used:,} / {config.max_tasks:,}. "
+                f"Tareas normales retiradas por conciliación: "
+                f"{venom_summary.get('normal_tasks_removed', 0):,}."
+            )
+        # Estos diagnósticos se retiraron de la interfaz. No generarlos en el
+        # backend evita conservar cientos de miles de dicts sin uso operativo.
+        golden_health_check = {"enabled": False, "below_target": []}
+        golden_universe_report = {"enabled": False, "summary": {}, "rows": []}
+        infaltable_universe_report = {"enabled": False, "summary": {}, "rows": []}
+        anchor_universe_report = {"enabled": False, "summary": {}, "rows": []}
+        kvi_universe_report = {"enabled": False, "summary": {}, "rows": []}
 
         normalize_result_storage(result)
+        # El catálogo puede haberse cargado después de crear el resultado.
+        # Conservar sus avisos sin duplicar los que Naked ya incorporó.
+        result.warnings.extend(warning for warning in catalogs.warnings if warning not in result.warnings)
+        phase("analytics.start", guard=True)
         analytics = build_planning_analytics(result, origins)
         apply_reporting_labels(result)
         schedule_block = schedule_block_summary(result, catalogs)
@@ -8353,7 +8511,7 @@ def execute_planning(
                 f"{copernico_cuts['products']:,} SKUs distintos. Sin esa "
                 "exclusión, esas líneas habrían tenido stock elegible."
             )
-        analytics["golden"] = build_golden_analytics(result)
+        analytics["golden"] = build_golden_analytics(result, detail_limit=20)
         naked_allocation_rows = [
             row
             for row in result.allocation_rows
@@ -8411,7 +8569,6 @@ def execute_planning(
             sweep_healthy_path = output_dir / (
                 f"Universo_Catalogo_Sin_Necesidad_{run_date:%d-%m-%Y}.csv"
             )
-            sweep_gap_rows: list[dict[str, Any]] = []
             with sweep_healthy_path.open(
                 "w", newline="", encoding="utf-8-sig"
             ) as healthy_handle:
@@ -8444,15 +8601,19 @@ def execute_planning(
                         healthy_writer.writerow(sweep_row)
                         sweep_healthy_count += 1
                     else:
-                        sweep_gap_rows.append(sweep_row)
-            result.base_rows.extend(sweep_gap_rows)
-            del sweep_gap_rows
+                        result.base_rows.append(sweep_row)
 
         # PRODUCT_NAME, CATEGORY_NAME y SWA en todos los entregables: una sola
         # pasada antes de escribir archivos.
         annotate_base_rows_with_engine(result.base_rows)
         engine.enrich_rows_with_product_info(result.base_rows, catalogs)
         engine.enrich_rows_with_product_info(result.allocation_rows, catalogs)
+        engine.enrich_operational_bulk_rows(
+            result.allocation_rows,
+            catalogs,
+            run_date,
+            config.default_m3_per_unit,
+        )
         excluded_f9 = {}
         f9_blocked_store_ids = engine_blocked_store_ids - pilot_store_ids
         for instruction in consolidation_summary.get("fountain9_instructions", []):
@@ -8491,6 +8652,20 @@ def execute_planning(
                 "tienen WAREHOUSE_ID/PRODUCT_ID válidos. Mother Base no generó "
                 "archivos para evitar planear con un Catálogo parcial."
             )
+        # Ya no se necesitan las representaciones de entrada para exportar.
+        # Mantener sólo contadores; las instrucciones completas están auditadas.
+        input_row_counts = {
+            "daily": len(daily_plan_rows), "otacon": len(engine_plan_rows),
+            "closed": len(closed_plan_rows), "manual": len(manually_excluded_plan_rows),
+            "city": len(blocked_plan_rows), "sku": len(excluded_plan_rows),
+        }
+        consolidation_summary.pop("fountain9_instructions", None)
+        del fountain9_instructions, naked_rows, pilot_fountain9_rows, non_pilot_plan_rows
+        del naked_result, engine_plan_rows, daily_plan_rows, active_plan_rows, plan_read
+        del rows_after_manual_stores, rows_after_closed_stores
+        del closed_plan_rows, manually_excluded_plan_rows, blocked_plan_rows, excluded_plan_rows
+        gc.collect()
+        phase("exports.workbook.start", guard=True, base_rows=len(result.base_rows), tasks=result.tasks_used)
         local_files = engine.create_output_files(
             result,
             config,
@@ -8499,11 +8674,27 @@ def execute_planning(
             output_dir,
         )
         local_files = [Path(path) for path in local_files]
+        phase("exports.workbook.done")
+        if include_venom_engine:
+            reconciliation_path = output_dir / f"Conciliacion_Venom_{run_date:%d-%m-%Y}.csv"
+            fields = ["normal_tasks_before", "normal_tasks_final", "normal_tasks_removed",
+                      "normal_units_removed", "tasks_added", "units_sent", "global_task_limit",
+                      "reconciliation_candidates", "reconciliation_evaluations",
+                      "reconciliation_pending", "reconciliation_seconds",
+                      "reconciliation_timed_out", "reconciliation_memory_limited"]
+            engine.write_csv(reconciliation_path, [{key: venom_summary.get(key, "") for key in fields}], fields)
+            local_files.append(reconciliation_path)
         if fountain9_audit:
             audit_path = output_dir / f"Auditoria_Fountain9_{run_date:%d-%m-%Y}.csv"
             audit_columns = list(dict.fromkeys(k for row in fountain9_audit for k in row))
             engine.write_csv(audit_path, fountain9_audit, audit_columns)
             local_files.append(audit_path)
+        audit_count = len(fountain9_audit)
+        audit_totals = {column: sum(row[column] for row in fountain9_audit) for column in
+                        ("DOI_SOLICITADO", "NAKED_EJECUTADO", "OTACON_RECUPERADO", "COBERTURA_FINAL_MB", "FALTANTE_FINAL")} if audit_count else None
+        # Excel/CSV ya contienen todo. La interfaz conserva sólo una muestra.
+        fountain9_audit = fountain9_audit[:100]
+        result.fountain9_audit = fountain9_audit
         if sweep_healthy_path is not None and sweep_healthy_count:
             local_files.append(sweep_healthy_path)
         elif sweep_healthy_path is not None:
@@ -8517,6 +8708,8 @@ def execute_planning(
             FOUNTAIN9_ZERO_REPORT_COLUMNS,
         )
         local_files.append(fountain9_zero_path)
+        fountain9_zero_count = len(fountain9_zero_rows)
+        del fountain9_zero_rows
         if outlier_summary["details"]:
             outlier_path = output_dir / (
                 f"Outliers_Fountain9_Excluidos_{run_date:%d-%m-%Y}.csv"
@@ -8536,7 +8729,13 @@ def execute_planning(
             insumos_rows,
             origins,
             include_insumos,
+            run_date,
+            config.default_m3_per_unit,
         )
+        # Insumos se anexan después de la escritura inicial; por eso la
+        # partición definitiva ocurre aquí, cuando cada Bulk ya está completo.
+        local_files = split_bulk_csvs_by_destination(local_files)
+        phase("exports.bulk.done", files=len(local_files))
 
         status_counts = Counter(
             row["TIPO_DE_CORTE"] for row in result.base_rows
@@ -8573,15 +8772,18 @@ def execute_planning(
             result, closed_summary, block_summary
         )
         no_recommendation_rows = build_no_recommendation_breakdown(result)
-        fountain9_comparison = build_fountain9_comparison_report(
-            result, catalogs, consolidated_input
-        )
         # SWA necesita el catálogo completo aunque ningún engine de cobertura
         # esté activo.
         swa_catalog_rows = ensure_catalog_rows()
         swa_report = build_swa_report(
             swa_catalog_rows, catalogs, result, insumos_summary
         )
+        fountain9_comparison = build_fountain9_comparison_report(
+            result, catalogs, consolidated_input, swa_report
+        )
+        del consolidated_input
+        gc.collect()
+        phase("summaries.done")
         if sweep_healthy_count:
             status_counts[CATALOG_UNIVERSE_HEALTHY_CUT] += sweep_healthy_count
         if closed_summary["requirements"]:
@@ -8600,6 +8802,7 @@ def execute_planning(
         pdf_path = output_dir / (
             f"Reporte_Ejecutivo_Planeacion_{run_date:%d-%m-%Y}.pdf"
         )
+        phase("exports.pdf.start", guard=True)
         write_executive_pdf(
             pdf_path,
             run_date=run_date,
@@ -8628,8 +8831,10 @@ def execute_planning(
             input_consolidation=consolidation_summary,
             outliers_f9=outlier_summary,
             fountain9_audit=fountain9_audit,
+            fountain9_audit_totals=audit_totals,
         )
         local_files.append(pdf_path)
+        phase("exports.pdf.done")
         print(
             "Requerimientos únicos del input: "
             f"{consolidation_summary['unique_requirements']:,}"
@@ -8638,8 +8843,8 @@ def execute_planning(
             f"Archivos consolidados: {consolidation_summary['files']:,} / "
             f"filas sumadas: {consolidation_summary['source_rows']:,}"
         )
-        print(f"Requerimientos activos del día: {len(daily_plan_rows):,}")
-        print(f"Requerimientos enviados a Otacon: {len(engine_plan_rows):,}")
+        print(f"Requerimientos activos del día: {input_row_counts['daily']:,}")
+        print(f"Requerimientos enviados a Otacon: {input_row_counts['otacon']:,}")
         print(
             "Otacon — MOV: "
             f"{engine_selection['naked_requirements']:,} / mínimos: "
@@ -8648,16 +8853,16 @@ def execute_planning(
         )
         print(
             "Requerimientos excluidos por tiendas cerradas: "
-            f"{len(closed_plan_rows):,}"
+            f"{input_row_counts['closed']:,}"
         )
         print(
             "Requerimientos excluidos temporalmente desde CODEC: "
-            f"{len(manually_excluded_plan_rows):,}"
+            f"{input_row_counts['manual']:,}"
         )
-        print(f"Requerimientos excluidos por ciudad: {len(blocked_plan_rows):,}")
+        print(f"Requerimientos excluidos por ciudad: {input_row_counts['city']:,}")
         print(
             "Requerimientos excluidos por SKU general: "
-            f"{len(excluded_plan_rows):,}"
+            f"{input_row_counts['sku']:,}"
         )
         print(
             "Outliers Fountain9 excluidos: "
@@ -8666,7 +8871,7 @@ def execute_planning(
         )
         print(
             "Casos Fountain9 con demanda, opening y ROQ en cero: "
-            f"{len(fountain9_zero_rows):,}"
+            f"{fountain9_zero_count:,}"
         )
         print(f"Tareas generadas: {result.tasks_used:,}")
         if avl_summary["enabled"]:
@@ -8709,10 +8914,15 @@ def execute_planning(
                 f"{insumos_summary['units_cut_moq']:,} unidades por MOQ"
             )
 
+    diagnostic_path = workspace / "Diagnostico_Planeacion.log"
+    if diagnostic_path.exists():
+        local_files.append(diagnostic_path)
+    phase("exports.zip.start", guard=True)
     zip_path = create_zip(
         local_files,
         workspace / f"Planeacion_{run_date:%d-%m-%Y}.zip",
     )
+    phase("exports.zip.done", zip_mib=round(zip_path.stat().st_size / 1024**2, 2))
     if simulation_mode:
         # Modo simulación: se corrió todo el pipeline real (para que los
         # números sean exactos), pero no debe quedar ningún archivo persistido
@@ -8751,7 +8961,9 @@ def execute_planning(
         "cuts_detail_rows": cuts_detail_rows,
         "no_recommendation_rows": no_recommendation_rows,
         "fountain9_comparison": fountain9_comparison,
-        "fountain9_audit": fountain9_audit,
+        "fountain9_audit": fountain9_audit[:100],
+        "fountain9_audit_count": audit_count,
+        "fountain9_audit_file": str(audit_path) if audit_count else "",
         "swa_report": swa_report,
         "warnings": list(result.warnings),
         "logs": captured.getvalue(),
@@ -8789,11 +9001,13 @@ def execute_planning(
             }
             for path in copernico_paths
         ],
-        "input_consolidation": consolidation_summary,
+        "input_consolidation": {key: value for key, value in consolidation_summary.items()
+                                if key != "fountain9_instructions"},
+        "diagnostic_log": str(workspace / "Diagnostico_Planeacion.log"),
         "engine_selection": engine_selection,
         "excluded_skus": sorted(excluded_sku_set),
-        "excluded_requirements": len(excluded_plan_rows),
-        "fountain9_zero_cases": len(fountain9_zero_rows),
+        "excluded_requirements": input_row_counts["sku"],
+        "fountain9_zero_cases": fountain9_zero_count,
         "outliers_f9": outlier_summary,
         "origin_storage_override": {
             "enabled": bool(apply_origin_storage_override),
@@ -10119,26 +10333,67 @@ def render_engine_summary_table(
     )
 
 
+def render_primary_downloads(run: dict[str, Any]) -> None:
+    """Muestra primero los archivos que Operación necesita para ejecutar."""
+    st.markdown('<span class="section-label">DESCARGAS OPERATIVAS</span>', unsafe_allow_html=True)
+    if run.get("simulation"):
+        st.info("MODO SIMULACIÓN: esta corrida no genera ZIP ni Bulk descargables.")
+        return
+
+    zip_path = Path(run["zip"])
+    st.download_button(
+        "Descargar planeación completa (.zip)",
+        data=deferred_download(zip_path),
+        on_click="ignore",
+        file_name=zip_path.name,
+        mime="application/zip",
+        key="download_zip_primary",
+        use_container_width=True,
+    )
+
+    bulk_pattern = re.compile(r"^BulkCD_(\d+)(?:_(.+))?\.csv$")
+    bulk_paths = sorted(
+        (Path(raw_path) for raw_path in run["files"] if bulk_pattern.match(Path(raw_path).name)),
+        key=lambda path: (
+            int(bulk_pattern.match(path.name).group(1)),
+            bulk_pattern.match(path.name).group(2) or "",
+        ),
+    )
+    if not bulk_paths:
+        st.caption("Esta corrida no generó Bulks por origen.")
+        return
+
+    st.caption(f"Bulk por origen ({len(bulk_paths):,})")
+    columns = st.columns(min(max(len(bulk_paths), 1), 3))
+    for index, path in enumerate(bulk_paths):
+        match = bulk_pattern.match(path.name)
+        origin = match.group(1) if match else ""
+        owner = f" · {match.group(2)}" if match and match.group(2) else ""
+        with columns[index % len(columns)]:
+            st.download_button(
+                f"Descargar Bulk {origin}{owner}",
+                data=deferred_download(path),
+                on_click="ignore",
+                file_name=path.name,
+                mime="text/csv",
+                key=f"download_bulk_primary_{index}",
+                use_container_width=True,
+            )
+
+
 def render_results(run: dict[str, Any]) -> None:
     planning_summary = run.get("analytics", {}).get("summary", {})
     st.markdown('<div class="result-title">PLANEACIÓN LISTA.</div>', unsafe_allow_html=True)
-    run_build = run.get("build")
-    if run_build == APP_BUILD:
-        st.caption(f"Versión del motor: {APP_BUILD}")
-    else:
+    render_primary_downloads(run)
+    venom_status = run.get("venom", {})
+    if venom_status.get("reconciliation_timed_out") or venom_status.get("reconciliation_memory_limited"):
+        reason = "memoria disponible" if venom_status.get("reconciliation_memory_limited") else "tiempo de conciliación"
         st.warning(
-            f"Esta corrida se generó con la versión: "
-            f"{run_build or 'sin sello (anterior a kazuhira-v9)'}. "
-            f"El código actual es {APP_BUILD}."
+            f"Venom: conciliación incompleta por protección de {reason}. "
+            "Los archivos contienen únicamente pedidos válidos dentro del máximo; "
+            "quedaron candidatos Venom pendientes de evaluar o completar. "
+            "Consulta el archivo Conciliacion_Venom incluido en el ZIP."
         )
-    st.markdown(
-        """
-        <div class="report-note">
-            REQUERIDO = necesidad original de Naked y Otacon (DOI y residual), sin la cobertura de Shalashaska, Solidus, Liquid, Venom ni Kazuhira · PLANEACIÓN FINAL = todo lo asignado, con todos los engines · PALLETS = mismo dato que M³ (VOLUMETRIA).
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
 
     swa_report = run.get("swa_report", {})
     if swa_report.get("enabled"):
@@ -10319,36 +10574,6 @@ def render_results(run: dict[str, Any]) -> None:
 
     render_planning_drive_section(run)
 
-    st.markdown(
-        '<div class="result-title">CIUDADES + TIENDAS ATENDIDAS.</div>',
-        unsafe_allow_html=True,
-    )
-    render_kpi_cards(
-        [
-            {
-                "category": "COBERTURA · GEOGRAFÍA",
-                "label": "CIUDADES ATENDIDAS",
-                "value": f"{planning_summary.get('cities_served', 0):,}",
-                "description": (
-                    "Número de ciudades distintas con al menos una unidad de producto "
-                    "asignada. No incluye insumos."
-                ),
-                "tone": "blue",
-            },
-            {
-                "category": "COBERTURA · TIENDAS",
-                "label": "TIENDAS ATENDIDAS",
-                "value": f"{planning_summary.get('stores_served', 0):,}",
-                "description": (
-                    "Warehouses destino distintos que reciben al menos una unidad de "
-                    "producto normal."
-                ),
-                "tone": "acid",
-            },
-        ],
-        columns_count=2,
-    )
-
     storage_override = run.get("origin_storage_override", {})
     if storage_override.get("enabled"):
         st.info(
@@ -10358,7 +10583,7 @@ def render_results(run: dict[str, Any]) -> None:
         )
 
     consolidation = run.get("input_consolidation", {})
-    if consolidation:
+    if False and consolidation:  # Se conserva para auditoría interna; no se muestra en el resultado.
         st.markdown(
             '<span class="section-label">CONSOLIDACIÓN DE ARCHIVOS</span>',
             unsafe_allow_html=True,
@@ -10418,24 +10643,50 @@ def render_results(run: dict[str, Any]) -> None:
             f"{city_block['stores']:,} tiendas y "
             f"{city_block['products']:,} productos antes de asignar stock."
         )
+
+    # Orden operativo de salida: primero qué se planeó y qué se cortó, después
+    # el detalle por ciudad/tienda y al final los archivos de descarga.
+    st.markdown('<span class="section-label">BREAKDOWN</span>', unsafe_allow_html=True)
+    st.markdown(
+        """
+        <div class="report-note">
+            PLANEADO = casos con al menos una unidad, por engine y causal · CORTES = lo no enviado, con motivo · SIN RECOMENDACIÓN = por qué Fountain9 no pidió nada (no es un corte).
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    st.markdown("##### Efectivamente planeado — por engine y causal")
+    render_capped_dataframe(
+        run.get("planned_by_engine_rows", []),
+        key="planned_by_engine",
+        offer_download=True,
+        file_label="planeado_por_engine",
+    )
+    st.markdown("##### Cortes — todo lo que no se mandó, por motivo")
+    render_capped_dataframe(
+        run.get("cuts_detail_rows", []),
+        key="cuts_detail",
+        offer_download=True,
+        file_label="cortes_por_motivo",
+    )
+    st.markdown("##### Sin recomendación — por qué Fountain9 no pidió nada")
+    st.caption(
+        "Fountain9 no pidió nada porque no detectó necesidad proyectada o porque "
+        "el inventario proyectado ya la cubría. Su SWA potencial es cero por "
+        "definición; si hay déficit, Mother Base lo entrega a los engines."
+    )
+    render_capped_dataframe(
+        run.get("no_recommendation_rows", []),
+        key="no_recommendation_breakdown",
+        offer_download=True,
+        file_label="sin_recomendacion_por_motivo",
+    )
+
     if run.get("simulation"):
-        st.markdown(
-            '<span class="section-label">DESCARGAR TODO</span>', unsafe_allow_html=True
-        )
-        st.info(
-            "MODO SIMULACIÓN: no se generaron archivos descargables. Corre sin "
-            "simulación para obtener CSV, Excel, PDF y ZIP."
-        )
+        pass
     else:
-        st.markdown('<span class="section-label">DESCARGAR TODO</span>', unsafe_allow_html=True)
+        st.markdown('<span class="section-label">ARCHIVOS ADICIONALES</span>', unsafe_allow_html=True)
         zip_path = Path(run["zip"])
-        st.download_button(
-            "Descargar planeación completa (.zip)",
-            data=zip_path.read_bytes(),
-            file_name=zip_path.name,
-            mime="application/zip",
-            use_container_width=True,
-        )
 
         with st.expander("¿Por qué no salió este SKU en esta tienda? (consulta puntual)"):
             st.caption(
@@ -10470,20 +10721,21 @@ def render_results(run: dict[str, Any]) -> None:
                     st.markdown("**Universo sano:**")
                     st.json(explanation["healthy"])
 
-        st.markdown('<span class="section-label">ARCHIVOS INDIVIDUALES</span>', unsafe_allow_html=True)
-
         def _download_button(path: Path, label: str, key: str) -> None:
             mime = (
                 "text/csv"
                 if path.suffix.lower() == ".csv"
                 else "application/pdf"
                 if path.suffix.lower() == ".pdf"
+                else "text/plain"
+                if path.suffix.lower() == ".log"
                 else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
             )
             st.markdown(f'<span class="file-pill">{path.name}</span>', unsafe_allow_html=True)
             st.download_button(
                 label,
-                data=path.read_bytes(),
+                data=deferred_download(path),
+                on_click="ignore",
                 file_name=path.name,
                 mime=mime,
                 key=key,
@@ -10529,7 +10781,7 @@ def render_results(run: dict[str, Any]) -> None:
                     path, "Descargar reporte de planeación", f"download_report_{index}"
                 )
 
-        if bulk_paths:
+        if False and bulk_paths:  # Los Bulks operativos ya se muestran al inicio.
             # No asumas una cantidad fija: hay tantos Bulk como orígenes
             # seleccionados hayan generado al menos una línea (más owner splits
             # de 425/856), así que esto siempre se acomoda al número real.
@@ -10589,64 +10841,12 @@ def render_results(run: dict[str, Any]) -> None:
                         path, f"Descargar {path.name}", f"download_other_{index}"
                     )
 
-    st.markdown('<span class="section-label">BREAKDOWN</span>', unsafe_allow_html=True)
-    st.markdown(
-        """
-        <div class="report-note">
-            PLANEADO = casos con al menos una unidad, por engine y causal · CORTES = lo no enviado, con motivo (COPÉRNICO desglosado) · SIN RECOMENDACIÓN = por qué Fountain9 no pidió nada (no es un corte) · OVERVIEW = planeado + cortes.
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-    st.markdown("##### Efectivamente planeado — por engine y causal")
-    planned_by_engine_rows = run.get("planned_by_engine_rows", [])
-    render_capped_dataframe(
-        planned_by_engine_rows,
-        key="planned_by_engine",
-        offer_download=True,
-        file_label="planeado_por_engine",
-    )
-
-    st.markdown("##### Cortes — todo lo que no se mandó, por motivo")
-    cuts_detail_rows = run.get("cuts_detail_rows", [])
-    render_capped_dataframe(
-        cuts_detail_rows,
-        key="cuts_detail",
-        offer_download=True,
-        file_label="cortes_por_motivo",
-    )
-
-    st.markdown("##### Sin recomendación — por qué Fountain9 no pidió nada")
-    st.caption(
-        "Fountain9 no pidió nada para estas tienda-SKU porque no detectó necesidad "
-        "proyectada o porque el inventario proyectado ya la cubría. SWA potencial "
-        "es cero por definición. Si existe un déficit, Mother Base lo entrega a los "
-        "engines; si no se logra cubrir, aparece como un corte real."
-    )
-    no_recommendation_rows = run.get("no_recommendation_rows", [])
-    render_capped_dataframe(
-        no_recommendation_rows,
-        key="no_recommendation_breakdown",
-        offer_download=True,
-        file_label="sin_recomendacion_por_motivo",
-    )
-
-    st.markdown("##### Overview general")
-    breakdown = ordered_breakdown_rows(
-        run["status_counts"], run.get("status_swa")
-    )
-    render_capped_dataframe(
-        breakdown,
-        key="breakdown_overview",
-        offer_download=True,
-        file_label="breakdown_overview",
-    )
-
     audit = run.get("fountain9_audit", [])
     if audit:
         st.markdown("### Auditoría Fountain9 DOI")
         st.caption("Una fila por origen F9, tienda y SKU. La recuperación se distribuye una sola vez entre las instrucciones pendientes.")
+        if run.get("fountain9_audit_count", len(audit)) > len(audit):
+            st.caption(f"Vista previa: {len(audit):,} de {run['fountain9_audit_count']:,} filas. La auditoría completa está en el CSV y en el Excel descargables.")
         render_capped_dataframe(audit, key="fountain9_doi_audit")
 
     fountain9_comparison = run.get("fountain9_comparison", {})
@@ -10656,16 +10856,60 @@ def render_results(run: dict[str, Any]) -> None:
             unsafe_allow_html=True,
         )
         st.caption(
-            "Cuánto más cubre Mother Base de lo que Fountain9 evalúa. 'Allocation "
-            "(DOI Based)' es la instrucción ejecutable de Fountain9."
+            "Comparativo ejecutivo de SWA: Fountain9 usa su instrucción "
+            "'Allocation (DOI Based)' y Mother Base usa el resultado completo "
+            "de la corrida sobre el catálogo."
         )
         f9 = fountain9_comparison["fountain9"]
         mb_mismo = fountain9_comparison["mother_base_mismo_alcance"]
         mb_adicional = fountain9_comparison["mother_base_adicional"]
         mb_total = fountain9_comparison["mother_base_total"]
+        mb_global_swa = fountain9_comparison["mother_base_global_swa"]
+        incremental_swa = fountain9_comparison["swa_incremental_vs_fountain9"]
+        improvement_pct = (
+            incremental_swa / f9["swa_ganado"] * 100
+            if f9["swa_ganado"] > 0
+            else None
+        )
+
+        st.markdown("###### Resultado ejecutivo — SWA ganado")
+        render_kpi_cards(
+            [
+                {
+                    "category": "BASELINE · FOUNTAIN9",
+                    "label": "SWA GANADO POR FOUNTAIN9",
+                    "value": f"{f9['swa_ganado']:,.4f}",
+                    "description": "SWA capturado por las asignaciones DOI entregadas por Fountain9.",
+                    "tone": "blue",
+                },
+                {
+                    "category": "RESULTADO · MOTHER BASE",
+                    "label": "SWA GANADO POR MOTHER BASE",
+                    "value": f"{mb_global_swa:,.4f}",
+                    "description": "SWA capturado por la corrida completa, incluidos los engines de cobertura.",
+                    "tone": "acid",
+                },
+                {
+                    "category": "IMPACTO · MOTHER BASE",
+                    "label": "SWA INCREMENTAL VS FOUNTAIN9",
+                    "value": f"{incremental_swa:+,.4f}",
+                    "description": (
+                        f"{improvement_pct:+,.1f}% sobre Fountain9."
+                        if improvement_pct is not None
+                        else "Fountain9 no ganó SWA en esta corrida; el incremento es absoluto."
+                    ),
+                    "tone": "violet" if incremental_swa >= 0 else "coral",
+                },
+            ],
+            columns_count=3,
+        )
+        st.caption(
+            "El titular compara el baseline Fountain9 contra el resultado integral de Mother Base. "
+            "El diagnóstico de abajo conserva el mismo universo para explicar cada diferencia."
+        )
 
         st.markdown(
-            f"###### Cara a cara — mismas "
+            f"###### Diagnóstico comparable — mismas "
             f"{fountain9_comparison['universo_total']:,} tienda-SKU que "
             "Fountain9 sí evaluó"
         )
@@ -10791,7 +11035,7 @@ def render_results(run: dict[str, Any]) -> None:
             columns_count=4,
         )
 
-        st.markdown("###### Mother Base — total real (mismo alcance + adicional)")
+        st.markdown("###### Mother Base — asignación dentro y fuera del alcance de Fountain9")
         render_kpi_cards(
             [
                 {
@@ -10884,8 +11128,9 @@ def render_results(run: dict[str, Any]) -> None:
             "con qué comparar."
         )
 
-    if run.get("analytics"):
-        render_planning_analytics(run["analytics"], run)
+    # El resultado termina aquí. Los diagnósticos extensos de salud por bucket
+    # y las tarjetas detalladas por engine quedan fuera de la vista operativa.
+    return
 
     golden_health_check = run.get("golden_health_check", {})
     if golden_health_check.get("enabled"):
@@ -10944,7 +11189,7 @@ def render_results(run: dict[str, Any]) -> None:
     st.markdown(
         """
         <div class="report-note">
-            Un bloque por engine, en orden de ejecución: Naked → Otacon → Solidus → Shalashaska → Liquid → Venom → Kazuhira, más Insumos como anexo. Solidus agrupa 4 coberturas de catálogo (AVL, Preventivo, Refuerzo y Cobertura sin Fountain9); los mínimos (hardcode) son de Otacon.
+            Un bloque por engine, en orden de ejecución: Naked → Otacon → Solidus → Shalashaska → Liquid → Kazuhira → cierre Venom, más Insumos como anexo. Solidus agrupa 4 coberturas de catálogo (AVL, Preventivo, Refuerzo y Cobertura sin Fountain9); los mínimos (hardcode) son de Otacon.
         </div>
         """,
         unsafe_allow_html=True,
@@ -12098,10 +12343,55 @@ def render() -> None:
             )
             st.warning(f"Se bloqueará completamente: {selected_names}")
 
+        with st.expander("Bloquear storages por tienda (opcional)"):
+            st.caption(
+                "Impide que cualquier engine envíe los storages elegidos a las "
+                "tiendas seleccionadas. No bloquea otros storages de esas tiendas."
+            )
+            storage_block_left, storage_block_right = st.columns(2)
+            with storage_block_left:
+                selected_storage_block_stores = st.multiselect(
+                    "Tiendas con restricción temporal",
+                    options=list(store_labels),
+                    default=[],
+                    format_func=lambda warehouse: store_labels.get(
+                        warehouse, str(warehouse)
+                    ),
+                    key="mb_storage_block_stores",
+                )
+            with storage_block_right:
+                selected_blocked_storages = st.multiselect(
+                    "Storages que no pueden recibir",
+                    options=["Room Temperature", "Refrigerated", "Freezer"],
+                    default=[],
+                    key="mb_blocked_storages",
+                )
+            if selected_storage_block_stores and selected_blocked_storages:
+                st.warning(
+                    "No se enviará "
+                    + ", ".join(selected_blocked_storages)
+                    + " a "
+                    + ", ".join(
+                        store_labels.get(store, str(store))
+                        for store in selected_storage_block_stores
+                    )
+                    + "."
+                )
+            elif selected_storage_block_stores or selected_blocked_storages:
+                st.info("Selecciona al menos una tienda y un storage para activar el bloqueo.")
+        blocked_storages_by_store = (
+            {
+                int(store): tuple(selected_blocked_storages)
+                for store in selected_storage_block_stores
+            }
+            if selected_storage_block_stores and selected_blocked_storages
+            else {}
+        )
+
+        st.session_state.setdefault("mb_minimum_positive_quantity", int(origin_defaults["minimum_positive_quantity"]))
         minimum_positive_quantity = st.number_input(
             "Mínimo de unidades a enviar (cuando sí se manda algo)",
             min_value=1,
-            value=int(origin_defaults["minimum_positive_quantity"]),
             step=1,
             key="mb_minimum_positive_quantity",
             help=(
@@ -12381,24 +12671,24 @@ def render() -> None:
                 if hardcode_low_net_transfer:
                     net_left, net_right = st.columns(2)
                     with net_left:
+                        st.session_state.setdefault("mb_net_transfer_max", float(origin_defaults["net_transfer_max"]))
                         net_transfer_max = float(
                             st.number_input(
                                 "Umbral máximo de net transfer (unidades)",
                                 min_value=0.0,
                                 max_value=50.0,
-                                value=float(origin_defaults["net_transfer_max"]),
                                 step=1.0,
                                 key="mb_net_transfer_max",
                                 help="La regla aplica cuando el net transfer es menor o igual a este umbral.",
                             )
                         )
                     with net_right:
+                        st.session_state.setdefault("mb_destination_stock_below", float(origin_defaults["destination_stock_below"]))
                         destination_stock_below = float(
                             st.number_input(
                                 "Umbral de inventario en destino (unidades)",
                                 min_value=0.0,
                                 max_value=50.0,
-                                value=float(origin_defaults["destination_stock_below"]),
                                 step=1.0,
                                 key="mb_destination_stock_below",
                                 help="La regla aplica cuando el inventario en destino es estrictamente menor a este umbral.",
@@ -12488,11 +12778,11 @@ def render() -> None:
                         f"{FICTITIOUS_ADU_NO_FOUNTAIN9:g}/día."
                     ),
                 )
+            st.session_state.setdefault("mb_avl_doh", float(origin_defaults["doh_target"]))
             avl_doh = st.number_input(
                 "DOH objetivo (AVL y preventivo)",
                 min_value=0.5,
                 max_value=30.0,
-                value=float(origin_defaults["doh_target"]),
                 step=0.5,
                 key="mb_avl_doh",
                 disabled=not (include_avl_fill or include_preventive_fill),
@@ -12522,11 +12812,11 @@ def render() -> None:
                             "Nunca modifica una recomendación de Fountain9."
                         ),
                     )
+                    st.session_state.setdefault(f"mb_special_{bucket.lower()}_doh", float(origin_defaults["doh_target"]))
                     bucket_doh = st.number_input(
                         f"DOH objetivo ({plural})",
                         min_value=0.5,
                         max_value=90.0,
-                        value=float(origin_defaults["doh_target"]),
                         step=0.5,
                         key=f"mb_special_{bucket.lower()}_doh",
                         disabled=not bucket_on,
@@ -12772,7 +13062,7 @@ def render() -> None:
         include_venom_engine = bool(st.session_state["mb_engine_venom_enabled"])
         if render_action_card(
             key="engine_venom_card",
-            eyebrow="ENGINE / 06 · DDMRP POST-PLANEACIÓN",
+            eyebrow="ENGINE / 07 · DDMRP POST-PLANEACIÓN",
             title="VENOM ENGINE",
             description=ENGINE_INFO["Venom"]["card"],
             active=include_venom_engine,
@@ -12784,6 +13074,12 @@ def render() -> None:
             st.session_state["mb_engine_venom_enabled"] = not include_venom_engine
             st.rerun()
         if include_venom_engine:
+            st.caption(
+                "Venom se calcula sobre la planeación normal terminada y ajusta "
+                "tareas/stock dentro del máximo global de CODEC. Sus pedidos "
+                "(+4 días) siguen separados. No reserva inventario por anticipado "
+                "ni vuelve a ejecutar toda la planeación."
+            )
             venom_left, venom_right = st.columns([2, 1])
             with venom_left:
                 venom_origins = st.multiselect(
@@ -12992,7 +13288,7 @@ def render() -> None:
         )
         if render_action_card(
             key="engine_kazuhira_card",
-            eyebrow="ENGINE / 07 · GARANTÍA TOTAL",
+            eyebrow="ENGINE / 06 · GARANTÍA TOTAL",
             title="KAZUHIRA ENGINE",
             description=(
                 ENGINE_INFO["Kazuhira"]["card"]
@@ -13280,6 +13576,7 @@ def render() -> None:
                     max_tasks=int(max_tasks),
                     run_date=run_date,
                     blocked_cities=tuple(selected_blocked_cities),
+                    blocked_storages_by_store=blocked_storages_by_store,
                     include_insumos=include_insumos,
                     include_avl_fill=include_avl_fill,
                     avl_doh=float(avl_doh),
@@ -13361,8 +13658,9 @@ def render() -> None:
                 status.update(label="Planeación finalizada", state="complete", expanded=False)
             st.session_state["last_run"] = run
         except Exception as exc:
-            st.session_state.pop("last_run", None)
             st.error(f"No se pudo completar la planeación: {exc}")
+            if st.session_state.get("last_run"):
+                st.info("La última planeación exitosa sigue disponible para descargar.")
             st.info(
                 "Revisa el CSV, el panel de estado y que los warehouses origen existan en TIENDA."
             )

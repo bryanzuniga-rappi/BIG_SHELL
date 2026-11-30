@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 from zoneinfo import ZoneInfo
@@ -20,6 +20,7 @@ import io
 import math
 import re
 import statistics
+import sys
 import unicodedata
 
 import openpyxl
@@ -55,6 +56,19 @@ class Config:
 
 CONFIG = Config()
 
+
+def compact_report_keys(row: dict[str, Any]) -> dict[str, Any]:
+    """Comparte nombres de columnas, sin cambiar valores ni identidad de la fila.
+
+    Los f-strings por origen creaban decenas de cadenas idénticas NUEVAS por
+    cada caso. Con 200k filas esto puede costar cientos de MiB innecesarios.
+    Sólo se internan nombres de columnas, nunca SKUs, textos o datos del usuario.
+    """
+    shared = {sys.intern(key) if isinstance(key, str) else key: value for key, value in row.items()}
+    row.clear()
+    row.update(shared)
+    return row
+
 # Capacidad "infinita" finita: evita inf en floor() y sigue siendo comparable.
 UNLIMITED_CAPACITY_M3 = 1e15
 
@@ -74,9 +88,11 @@ STOCK_INCOMING_COLUMN_ALIASES = ("INCOMING_TR", "INCOMING")
 
 OUTPUT_COLUMNS = [
     "WAREHOUSE_DESTINATION",
+    "WAREHOUSE_NAME",
     "WAREHOUSE_SOURCE",
     "RETAIL_ID",
     "QUANTITY",
+    "TOTAL_M3",
     "PLANNED_DATE",
     "ROUTE",
     "DELIVERY_PRIORITY",
@@ -685,6 +701,11 @@ class Catalogs:
     schedule_days_by_storage: dict[tuple[int, int, str], frozenset[str]] = field(
         default_factory=dict
     )
+    # Restricción manual temporal de CODEC: {tienda destino -> storages que
+    # no puede recibir}. Aplica a todos los engines.
+    blocked_storages_by_destination: dict[int, frozenset[str]] = field(
+        default_factory=dict
+    )
     # Toggle de CODEC "Bloquear envíos fuera de frecuencia". Apagado por
     # default para no alterar corridas existentes.
     schedule_block_enabled: bool = False
@@ -1259,7 +1280,14 @@ def source_value_category(catalogs: Catalogs, source: int, sku: int) -> str:
 
 
 def source_storage_type(catalogs: Catalogs, source: int, sku: int) -> str:
-    """Resuelve STORAGE por origen cuando el override está habilitado."""
+    """Resuelve STORAGE por origen cuando el override está habilitado.
+
+    444 y 831 son CEDIS de ambiente para fines operativos: cualquier SKU que
+    salga de ellos se publica y agenda como ``Room Temperature``. Esto se
+    evalúa antes de overrides de COPÉRNICO o de catálogo.
+    """
+    if source in {444, 831}:
+        return "Room Temperature"
     copernico_storage = clean_text(
         catalogs.copernico_storage_by_warehouse.get((source, sku))
     )
@@ -1550,7 +1578,7 @@ def calculate_target_quantity(row: dict[str, Any], config: Config) -> tuple[int,
 
 # ---- Motor de asignación ------------------------------------------------
 
-def source_stock_components(catalogs: Catalogs, source: int, sku: int) -> dict[str, Any]:
+def source_stock_components(catalogs: Catalogs, source: int, sku: int, *, owner_totals=None) -> dict[str, Any]:
     base = max(catalogs.stock_base.get((source, sku), 0.0), 0.0)
     unavailable = max(catalogs.unavailable_stock.get((source, sku), 0.0), 0.0)
     # Si el SKU no aparece en absoluto en COPÉRNICO para este origen (ni
@@ -1564,7 +1592,7 @@ def source_stock_components(catalogs: Catalogs, source: int, sku: int) -> dict[s
     adjusted = max(base - unavailable - copernico_unusable, 0.0)
     owner_total: int | None = None
     if source in OWNER_SPLIT_SOURCES:
-        owner_total = sum(
+        owner_total = owner_totals.get((source, sku), 0) if owner_totals is not None else sum(
             quantity
             for (owner_source, owner_sku, _), quantity in catalogs.owner_stock.items()
             if owner_source == source and owner_sku == sku
@@ -1584,6 +1612,20 @@ def source_stock_components(catalogs: Catalogs, source: int, sku: int) -> dict[s
     }
 
 
+def operational_route_key(row: dict[str, Any]) -> tuple[int, int, int, bool]:
+    """La entrega de Venom (+4) es un pedido distinto de la entrega normal."""
+    return (
+        int(row["WAREHOUSE_SOURCE"]),
+        int(row["WAREHOUSE_DESTINATION"]),
+        int(row["RETAIL_ID"]),
+        "VENOM" in str(row.get("PLANNING_REASON", "")).upper(),
+    )
+
+
+def operational_task_key(row: dict[str, Any]) -> tuple[int, int, int, bool, str]:
+    return (*operational_route_key(row), str(row.get("OWNER_NAME", "")))
+
+
 def apply_owner_inventory_partition(
     result: "PlanningResult",
     catalogs: Catalogs,
@@ -1595,12 +1637,12 @@ def apply_owner_inventory_partition(
 
     original_rows = list(result.allocation_rows)
     explicit_tasks = {
-        (r["WAREHOUSE_SOURCE"], r["WAREHOUSE_DESTINATION"], r["RETAIL_ID"], r.get("OWNER_NAME", ""))
+        operational_task_key(r)
         for r in original_rows if r.get("OWNER_NAME") or r["WAREHOUSE_SOURCE"] not in OWNER_SPLIT_SOURCES
     }
-    explicit_routes = {key[:3] for key in explicit_tasks}
+    explicit_routes = {key[:4] for key in explicit_tasks}
     pending_routes = {
-        (r["WAREHOUSE_SOURCE"], r["WAREHOUSE_DESTINATION"], r["RETAIL_ID"])
+        operational_route_key(r)
         for r in original_rows if r["WAREHOUSE_SOURCE"] in OWNER_SPLIT_SOURCES and not r.get("OWNER_NAME")
     } - explicit_routes
     extra_task_budget = max(config.max_tasks - len(explicit_tasks) - len(pending_routes), 0)
@@ -1629,7 +1671,7 @@ def apply_owner_inventory_partition(
             owner_lines[(source, reserved_owner)] += 1
             continue
 
-        route = (source, int(original["WAREHOUSE_DESTINATION"]), sku)
+        route = operational_route_key(original)
         pools = [(owner, quantity) for (src, product, owner), quantity in remaining.items()
                  if src == source and product == sku and quantity > 0]
         pools.sort(key=lambda item: ((*route, item[0]) not in explicit_tasks,
@@ -1669,19 +1711,20 @@ def apply_owner_inventory_partition(
 
     result.allocation_rows = partitioned
     result.tasks_used = len({
-        (r["WAREHOUSE_SOURCE"], r["WAREHOUSE_DESTINATION"], r["RETAIL_ID"], r.get("OWNER_NAME", ""))
+        operational_task_key(r)
         for r in partitioned if int(r.get("QUANTITY", 0)) > 0
     })
     setattr(result, "owner_partition_applied", True)
 
     if units_cut:
-        remaining_by_source_key: Counter[tuple[int, int, int]] = Counter()
+        remaining_by_source_key: Counter[tuple[int, int, int, bool]] = Counter()
         for allocation in partitioned:
             remaining_by_source_key[
                 (
                     int(allocation["WAREHOUSE_DESTINATION"]),
                     int(allocation["RETAIL_ID"]),
                     int(allocation["WAREHOUSE_SOURCE"]),
+                    "VENOM" in str(allocation.get("PLANNING_REASON", "")).upper(),
                 )
             ] += int(allocation["QUANTITY"])
 
@@ -1690,15 +1733,16 @@ def apply_owner_inventory_partition(
         for row in result.base_rows:
             destination = int(row["WAREHOUSE_DESTINATION"])
             sku = int(row["RETAIL_ID"])
+            is_venom = "VENOM" in str(row.get("TIPO_DE_CORTE", "")).upper()
             source_parts = []
             assigned = 0
             for source in config.origin_warehouses:
                 previous_source = int(row.get(f"ASIGNADO_{source}", 0) or 0)
                 available = remaining_by_source_key[
-                    (destination, sku, source)
+                    (destination, sku, source, is_venom)
                 ]
                 quantity = min(previous_source, available)
-                remaining_by_source_key[(destination, sku, source)] -= quantity
+                remaining_by_source_key[(destination, sku, source, is_venom)] -= quantity
                 row[f"ASIGNADO_{source}"] = quantity
                 assigned += quantity
                 if quantity:
@@ -1814,6 +1858,31 @@ def is_schedule_blocked(
     if not allowed_days:
         return False
     return catalogs.run_weekday_norm not in allowed_days
+
+
+def is_storage_blocked(
+    catalogs: Catalogs, source: int, destination: int, sku: int | None = None
+) -> bool:
+    """True si CODEC bloqueó el storage real de ese origen para la tienda.
+
+    El storage se resuelve por origen, por lo que respeta los overrides de
+    COPÉRNICO y la regla fija de ambiente para 444/831.
+    """
+    if sku is None:
+        return False
+    blocked = catalogs.blocked_storages_by_destination.get(destination, frozenset())
+    if not blocked:
+        return False
+    return source_storage_type(catalogs, source, sku).casefold() in blocked
+
+
+def is_delivery_blocked(
+    catalogs: Catalogs, source: int, destination: int, sku: int | None = None
+) -> bool:
+    """Restricciones de entrega por frecuencia o storage de tienda."""
+    return is_schedule_blocked(catalogs, source, destination, sku) or is_storage_blocked(
+        catalogs, source, destination, sku
+    )
 
 
 # Etiquetas cortas para el TIPO_DE_CORTE detallado de COPÉRNICO. Deben
@@ -2061,6 +2130,7 @@ def plan_transfers(
         origin_before: dict[int, int] = {}
         regional_blocks: dict[int, bool] = {}
         schedule_blocks: dict[int, bool] = {}
+        storage_blocks: dict[int, bool] = {}
         for source in config.origin_warehouses:
             info = get_stock_info(source, sku)
             origin_info[source] = info
@@ -2073,9 +2143,8 @@ def plan_transfers(
                 city_norm,
                 is_golden,
             )
-            schedule_blocks[source] = is_schedule_blocked(
-                catalogs, source, destination, sku
-            )
+            schedule_blocks[source] = is_schedule_blocked(catalogs, source, destination, sku)
+            storage_blocks[source] = is_storage_blocked(catalogs, source, destination, sku)
 
         allocations: list[tuple[int, int]] = []
         candidate_allocations: list[tuple[int, int]] = []
@@ -2139,7 +2208,7 @@ def plan_transfers(
             capacity_limited = capacity_target < target
             remaining_candidate = capacity_target
             for source in eligible_sources:
-                if regional_blocks[source] or schedule_blocks[source]:
+                if regional_blocks[source] or schedule_blocks[source] or storage_blocks[source]:
                     continue
                 available = stock_remaining[(source, sku)]
                 quantity = min(remaining_candidate, available)
@@ -2189,13 +2258,21 @@ def plan_transfers(
                 origin_before[source]
                 for source in eligible_sources
                 if schedule_blocks[source] and not regional_blocks[source]
+                and not storage_blocks[source]
+            )
+            storage_blocked_stock = sum(
+                origin_before[source]
+                for source in eligible_sources
+                if storage_blocks[source] and not regional_blocks[source]
             )
             # Unidades excluidas por COPÉRNICO (ubicación no usable, LOST,
             # etc.) en orígenes que de otra forma serían elegibles.
             copernico_unusable_stock = sum(
                 origin_info[source].get("copernico_unusable", 0)
                 for source in eligible_sources
-                if not regional_blocks[source] and not schedule_blocks[source]
+                if not regional_blocks[source]
+                and not schedule_blocks[source]
+                and not storage_blocks[source]
             )
             copernico_reason = (
                 dominant_copernico_reason(
@@ -2206,6 +2283,7 @@ def plan_transfers(
                         for source in eligible_sources
                         if not regional_blocks[source]
                         and not schedule_blocks[source]
+                        and not storage_blocks[source]
                     ),
                 )
                 if copernico_unusable_stock > 0
@@ -2249,6 +2327,12 @@ def plan_transfers(
                     f"un origen sin envío programado hoy ({WEEKDAY_DISPLAY_NAMES.get(catalogs.run_weekday_norm, catalogs.run_weekday_norm)}) "
                     "según SCHEDULE"
                 )
+            elif assigned > 0 and storage_blocked_stock > 0:
+                tipo_corte = "OK PARCIAL - BLOQUEO POR STORAGE"
+                detalle_motivo = (
+                    f"Asignadas {assigned} de {target}; parte del stock quedó "
+                    "bloqueada por la restricción de storage de CODEC"
+                )
             elif assigned > 0 and copernico_unusable_stock > 0:
                 tipo_corte = f"OK PARCIAL - CORTE POR COPÉRNICO{copernico_tipo_suffix}"
                 detalle_motivo = (
@@ -2276,6 +2360,12 @@ def plan_transfers(
                     "El stock disponible está en un origen sin envío programado "
                     f"hoy ({WEEKDAY_DISPLAY_NAMES.get(catalogs.run_weekday_norm, catalogs.run_weekday_norm)}) "
                     "según SCHEDULE"
+                )
+            elif storage_blocked_stock > 0:
+                tipo_corte = "BLOQUEO POR STORAGE"
+                detalle_motivo = (
+                    "El storage de los orígenes disponibles está bloqueado para "
+                    "esta tienda desde CODEC"
                 )
             elif copernico_unusable_stock > 0:
                 tipo_corte = f"CORTE POR COPÉRNICO{copernico_tipo_suffix}"
@@ -2397,13 +2487,14 @@ def plan_transfers(
                     f"STOCK_ANTES_{source}": origin_before[source],
                     f"BLOQUEO_REGIONAL_{source}": regional_blocks[source],
                     f"BLOQUEO_FRECUENCIA_{source}": schedule_blocks[source],
+                    f"BLOQUEO_STORAGE_{source}": storage_blocks[source],
                     f"VALUE_{source}": source_value_category(catalogs, source, sku),
                     f"STORAGE_{source}": source_storage_type(catalogs, source, sku),
                     f"ASIGNADO_{source}": assigned_by_origin[source],
                     f"STOCK_REMANENTE_{source}": stock_remaining[(source, sku)],
                 }
             )
-        base_rows.append(report_row)
+        base_rows.append(compact_report_keys(report_row))
 
         if (
             stock_insufficient
@@ -2437,6 +2528,7 @@ def plan_transfers(
         second_pass_before: dict[int, int] = {}
         second_pass_blocks: dict[int, bool] = {}
         second_pass_schedule_blocks: dict[int, bool] = {}
+        second_pass_storage_blocks: dict[int, bool] = {}
         candidates: list[tuple[int, int]] = []
         remaining = second_pass_target
         for source in config.origin_warehouses:
@@ -2450,9 +2542,11 @@ def plan_transfers(
                 row["ES_GOLDEN"],
             )
             schedule_blocked = is_schedule_blocked(catalogs, source, destination, sku)
+            storage_blocked = is_storage_blocked(catalogs, source, destination, sku)
             second_pass_blocks[source] = blocked
             second_pass_schedule_blocks[source] = schedule_blocked
-            if blocked or schedule_blocked:
+            second_pass_storage_blocks[source] = storage_blocked
+            if blocked or schedule_blocked or storage_blocked:
                 continue
             quantity = min(remaining, stock_remaining[(source, sku)])
             if quantity > 0:
@@ -2505,12 +2599,21 @@ def plan_transfers(
         schedule_blocked_stock = sum(
             second_pass_before[source]
             for source in config.origin_warehouses
-            if second_pass_schedule_blocks[source] and not second_pass_blocks[source]
+            if second_pass_schedule_blocks[source]
+            and not second_pass_blocks[source]
+            and not second_pass_storage_blocks[source]
+        )
+        storage_blocked_stock = sum(
+            second_pass_before[source]
+            for source in config.origin_warehouses
+            if second_pass_storage_blocks[source] and not second_pass_blocks[source]
         )
         copernico_unusable_stock = sum(
             source_stock_components(catalogs, source, sku)["copernico_unusable"]
             for source in config.origin_warehouses
-            if not second_pass_blocks[source] and not second_pass_schedule_blocks[source]
+            if not second_pass_blocks[source]
+            and not second_pass_schedule_blocks[source]
+            and not second_pass_storage_blocks[source]
         )
         copernico_reason = (
             dominant_copernico_reason(
@@ -2521,6 +2624,7 @@ def plan_transfers(
                     for source in config.origin_warehouses
                     if not second_pass_blocks[source]
                     and not second_pass_schedule_blocks[source]
+                    and not second_pass_storage_blocks[source]
                 ),
             )
             if copernico_unusable_stock > 0
@@ -2549,6 +2653,12 @@ def plan_transfers(
             detalle_motivo = (
                 f"Segunda pasada: asignadas {assigned} de {target}; parte del "
                 "stock está en un origen sin envío programado hoy según SCHEDULE"
+            )
+        elif storage_blocked_stock > 0:
+            tipo_corte = "OK PARCIAL - BLOQUEO POR STORAGE"
+            detalle_motivo = (
+                f"Segunda pasada: asignadas {assigned} de {target}; parte del "
+                "stock está bloqueada por la restricción de storage de CODEC"
             )
         elif copernico_unusable_stock > 0:
             tipo_corte = (
@@ -2672,6 +2782,66 @@ def enrich_rows_with_product_info(
         row["SWA_POTENTIAL_GAIN_COUNTRY"] = (
             catalogs.swa_potential_gain.get(swa_key, 0.0) if swa_key else 0.0
         )
+
+
+def planned_date_for_storage(storage: Any, run_date: date) -> str:
+    """Fecha de entrega obligatoria para Bulk, serializada como texto Excel.
+
+    Room Temperature = D+1, Refrigerated = D+2 y Freezer = D+3. Cualquier
+    storage vacío/no reconocido se trata conservadoramente como ambiente.
+    El CSV ya transporta la fecha como texto; no se antepone apóstrofo porque
+    DispatchTrack lo interpreta como un carácter literal e invalida el campo.
+    """
+    storage_norm = clean_text(storage).casefold()
+    offset = 3 if "freez" in storage_norm else 2 if "refriger" in storage_norm else 1
+    return (run_date + timedelta(days=offset)).strftime("%d-%m-%Y")
+
+
+def enrich_operational_bulk_rows(
+    rows: list[dict[str, Any]],
+    catalogs: Catalogs,
+    run_date: date,
+    default_m3_per_unit: float | None = None,
+) -> None:
+    """Completa las columnas operativas requeridas en cada línea de Bulk.
+
+    La fecha, tienda, storage real por origen y volumetría se calculan al final
+    de la corrida para que todos los engines, incluidos los que agregan líneas
+    después de Naked, publiquen exactamente el mismo contrato de salida.
+    """
+    fallback_m3 = (
+        CONFIG.default_m3_per_unit
+        if default_m3_per_unit is None
+        else float(default_m3_per_unit)
+    )
+    for row in rows:
+        source = to_id(row.get("WAREHOUSE_SOURCE"), "Bulk.WAREHOUSE_SOURCE", True)
+        destination = to_id(
+            row.get("WAREHOUSE_DESTINATION"), "Bulk.WAREHOUSE_DESTINATION", True
+        )
+        sku = to_id(row.get("RETAIL_ID"), "Bulk.RETAIL_ID", True)
+        quantity = max(to_float(row.get("QUANTITY"), 0.0), 0.0)
+        store = catalogs.stores.get(destination, {}) if destination is not None else {}
+        storage = (
+            source_storage_type(catalogs, source, sku)
+            if source is not None and sku is not None
+            else clean_text(row.get("STORAGE")) or "Room Temperature"
+        )
+        m3_per_unit = (
+            catalogs.volume_m3.get(sku, fallback_m3)
+            if sku is not None
+            else fallback_m3
+        )
+        row["WAREHOUSE_NAME"] = store.get("warehouse_name", "")
+        row["STORAGE"] = storage
+        row["TOTAL_M3"] = round(quantity * float(m3_per_unit), 6)
+        # Venom es una reposición post-planeación: independientemente del
+        # storage, se programa cuatro días después de la corrida. Las líneas
+        # restantes conservan el calendario por storage.
+        if "VENOM" in str(row.get("PLANNING_REASON", "")).upper():
+            row["PLANNED_DATE"] = (run_date + timedelta(days=4)).strftime("%d-%m-%Y")
+        else:
+            row["PLANNED_DATE"] = planned_date_for_storage(storage, run_date)
 
 
 def excel_safe(value: Any) -> Any:
@@ -2970,7 +3140,16 @@ def write_planning_report(
 def consolidate_operational_rows(rows):
     grouped = {}
     for row in rows:
-        key = tuple(row[k] for k in ("WAREHOUSE_SOURCE", "WAREHOUSE_DESTINATION", "RETAIL_ID"))
+        # Venom es una transferencia independiente: aun cuando comparta
+        # origen, destino y SKU con otro engine debe conservar su propia línea
+        # operativa y su PLANNED_DATE +4.
+        is_venom = "VENOM" in str(row.get("PLANNING_REASON", "")).upper()
+        key = (
+            row["WAREHOUSE_SOURCE"],
+            row["WAREHOUSE_DESTINATION"],
+            row["RETAIL_ID"],
+            is_venom,
+        )
         if key not in grouped:
             grouped[key] = dict(row)
         else:

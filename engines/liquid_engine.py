@@ -408,7 +408,7 @@ def apply_liquid_engine(
                         is_golden,
                     ):
                         continue
-                    if engine.is_schedule_blocked(catalogs, source, destination, sku):
+                    if engine.is_delivery_blocked(catalogs, source, destination, sku):
                         continue
                     priority_rank = min(
                         priority_rank,
@@ -484,7 +484,7 @@ def apply_liquid_engine(
                 is_golden,
             ):
                 continue
-            if engine.is_schedule_blocked(catalogs, source, destination, sku):
+            if engine.is_delivery_blocked(catalogs, source, destination, sku):
                 continue
 
             capacity = catalogs.store_capacity.get(
@@ -768,7 +768,7 @@ def apply_liquid_engine(
                         ],
                     }
                 )
-            result.base_rows.append(base_row)
+            result.base_rows.append(engine.compact_report_keys(base_row))
             next_order += 1
             stores_sent.add(destination)
 

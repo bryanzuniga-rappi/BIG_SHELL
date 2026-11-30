@@ -444,7 +444,7 @@ def apply_shalashaska_engine(
                 catalogs, source, destination, sku, city_norm, is_golden
             ):
                 continue
-            if engine.is_schedule_blocked(catalogs, source, destination, sku):
+            if engine.is_delivery_blocked(catalogs, source, destination, sku):
                 continue
             priority_rank = min(priority_rank, priority_profile["rank"])
         candidate.update(
@@ -524,7 +524,7 @@ def apply_shalashaska_engine(
             ):
                 summary["skipped_regional_block"] += 1
                 continue
-            if engine.is_schedule_blocked(catalogs, source, destination, sku):
+            if engine.is_delivery_blocked(catalogs, source, destination, sku):
                 summary["skipped_schedule_block"] += 1
                 continue
 
@@ -735,6 +735,7 @@ def apply_shalashaska_engine(
                     "y share de ventas entre rutas que ya salían desde el origen."
                 ),
                 "POR_MERMAR_ORIGEN": int(candidate["STOCK_AVAILABLE"]),
+                "OBJETIVO_EVACUACION_ORIGEN": int(available),
                 "VALOR_POR_MERMAR": float(candidate["VALUE_STOCK"]),
                 "FECHA_LLEGADA": candidate["ARRIVAL_DATE"].isoformat(),
                 "FECHA_CADUCIDAD": candidate["EXPIRATION_DATE"].isoformat(),
@@ -768,7 +769,7 @@ def apply_shalashaska_engine(
                         f"STOCK_REMANENTE_{configured_source}": configured_remaining,
                     }
                 )
-            result.base_rows.append(base_row)
+            result.base_rows.append(engine.compact_report_keys(base_row))
             next_order += 1
             stores_sent.add(destination)
 
