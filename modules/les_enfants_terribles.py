@@ -194,7 +194,6 @@ def configured_chedraui_origins(workbook_bytes: bytes | None) -> tuple[int, ...]
 
 ALEPH_SHEETS = {
     "CATALOGO",
-    "KVI",
     "NO_DISPONIBLE",
     "POR_MERMAR",
     "STOCK",
@@ -223,7 +222,6 @@ REQUIRED_DATABASE_SHEETS = (
     "PILOTO",
     "CEDIS_CHEDRAUI",
     "CATALOGO",
-    "KVI",
     "NO_DISPONIBLE",
     "POR_MERMAR",
     "STOCK",
@@ -281,13 +279,19 @@ SHEET_DESCRIPTIONS = {
         "se excluyen completamente del stock utilizable."
     ),
     "CAP_RECIBO": (
-        "Capacidad máxima de recibo de cada tienda expresada en metros cúbicos."
+        "Capacidad máxima de recibo de cada tienda en metros cúbicos "
+        "(columna CAPACIDAD). La columna opcional LIMITE es el máximo de pallets "
+        "(m³) por recibo en D+1: en las tiendas con LIMITE menor que CAPACIDAD, "
+        "si lo que llega del 444 + 831 en D+1 pasa el límite, las líneas de mayor "
+        "volumen del 831 se mueven a D+2. LIMITE vacío o igual a la capacidad no "
+        "activa ese flujo; no puede ser mayor que la capacidad. ORIGINAL y "
+        "DIFERENCIA no se usan."
     ),
-    "RECIBO_DOBLE": (
-        "Opcional. Columna A = warehouse de la tienda y columna B = máximo de "
-        "pallets (m³) por recibo en D+1. Solo para esas tiendas, si lo que llega "
-        "del 444 + 831 en D+1 pasa el máximo, las líneas de mayor volumen del 831 "
-        "se mueven a D+2. La capacidad de CAP_RECIBO debe ser mayor o igual."
+    "SOTANO_CEDA": (
+        "Opcional. Una columna PRODUCT_ID. En 811 y 834, los SKUs listados salen "
+        "en una TR separada de la normal: un Bulk adicional (BulkCD_811_SOTANO / "
+        "BulkCD_834_SOTANO) con solo esos SKUs, con las mismas reglas del plan, "
+        "y se quitan del Bulk normal."
     ),
     "FARMA": (
         "Combinaciones WAREHOUSE_ID + PRODUCT_ID que se bloquean completamente "
@@ -310,10 +314,6 @@ SHEET_DESCRIPTIONS = {
         "detectar oportunidades de quiebre y completar tareas disponibles mediante "
         "la cobertura AVL opcional."
     ),
-    "KVI": (
-        "Productos KVI definidos por warehouse destino y PRODUCT_ID. Se atienden "
-        "antes que los productos regulares, sin poder saltarse bloqueos operativos."
-    ),
     "NO_DISPONIBLE": (
         "Stock no disponible por warehouse y producto que debe descontarse del "
         "inventario disponible final."
@@ -335,7 +335,9 @@ SHEET_DESCRIPTIONS = {
     ),
     "GOLDEN_INFALTABLES_ANCHOR": (
         "Clasificación por warehouse destino y producto. Define por separado "
-        "INFALTABLES, GOLDEN y ANCHOR con jerarquía estricta en ese orden."
+        "INFALTABLES, GOLDEN y ANCHOR con jerarquía estricta en ese orden, y en "
+        "la columna IS_KVI los productos KVI (antes hoja KVI), que se atienden "
+        "antes que los regulares sin saltarse bloqueos operativos."
     ),
     "TIENDA": (
         "Catálogo de warehouses con nombre, ciudad y SHARE. Liquid Engine usa "
@@ -370,7 +372,6 @@ ALEPH_MAX_AGE_HOURS = {
     "INSUMOS": 1.2,
     "NO_DISPONIBLE": 1.2,
     "POR_MERMAR": 24.0,
-    "KVI": 24.0,
     "CATALOGO": 24.0,
     "GOLDEN_INFALTABLES_ANCHOR": 24.0,
     "TIENDA": 24.0,
@@ -621,6 +622,10 @@ INSUMO_ALLOWED_DESTINATIONS: dict[int, frozenset[int]] = {
         53, 71, 63, 263, 52, 417, 184, 49,
     }),
 }
+
+# SKUs cuya whitelist de arriba se puede apagar desde el toggle de CODEC
+# «Restringir insumo 90532 a su bloque de tiendas». El 82126 sigue fijo.
+INSUMO_TOGGLEABLE_RESTRICTION_SKUS: frozenset[int] = frozenset({90532})
 
 # Se mantiene el mecanismo para futuras reglas de ciudad, pero 82126 y 90532
 # ya no se filtran por ciudad: su whitelist contiene CDMX, GDL y MTY.
@@ -2907,6 +2912,7 @@ def append_insumos_to_bulk_444(
     include_insumos: bool,
     run_date: date | None = None,
     default_m3_per_unit: float = engine.CONFIG.default_m3_per_unit,
+    restrict_insumo_90532: bool = True,
 ) -> dict[str, Any]:
     """Anexa insumos limitados por stock ajustado del 444 y por su MOQ."""
     summary = {
@@ -2952,6 +2958,11 @@ def append_insumos_to_bulk_444(
         if sku in catalogs.excluded_products:
             continue
         allowed_destinations = INSUMO_ALLOWED_DESTINATIONS.get(sku)
+        if (
+            not restrict_insumo_90532
+            and sku in INSUMO_TOGGLEABLE_RESTRICTION_SKUS
+        ):
+            allowed_destinations = None
         if (
             allowed_destinations is not None
             and destination not in allowed_destinations
@@ -3255,6 +3266,55 @@ def split_bulk_csvs_by_destination(
             )
     return output_files
 
+
+
+def split_sotano_ceda_bulks(
+    local_files: list[Path],
+    result,
+    catalogs,
+) -> dict[int, dict[str, int]]:
+    """Separa de 811/834 los SKUs de SOTANO_CEDA en un Bulk propio.
+
+    Solo cambia la salida: el plan (stock, capacidad, tareas, fechas) ya está
+    decidido. Corre después de reescribir los Bulks. Las líneas Venom (D+4)
+    de esos SKUs también van al Bulk de sótano, como línea separada.
+    """
+    skus = set(getattr(catalogs, "sotano_ceda_skus", set()) or ())
+    summary: dict[int, dict[str, int]] = {}
+    if not skus:
+        return summary
+    for source in engine.SOTANO_CEDA_SOURCES:
+        normal_path = next(
+            (p for p in local_files if p.name == f"BulkCD_{source}.csv"), None
+        )
+        if normal_path is None:
+            continue
+        source_rows = [
+            row for row in result.allocation_rows
+            if int(row["WAREHOUSE_SOURCE"]) == source
+        ]
+        sotano_rows = [r for r in source_rows if int(r["RETAIL_ID"]) in skus]
+        if not sotano_rows:
+            continue
+        normal_rows = [r for r in source_rows if int(r["RETAIL_ID"]) not in skus]
+        sotano_path = normal_path.with_name(
+            f"BulkCD_{source}_{engine.SOTANO_CEDA_SUFFIX}.csv"
+        )
+        sotano_consolidated = consolidate_bulk_rows(sotano_rows)
+        engine.write_csv(sotano_path, sotano_consolidated, BULK_OUTPUT_COLUMNS)
+        local_files.append(sotano_path)
+        if normal_rows:
+            engine.write_csv(
+                normal_path, consolidate_bulk_rows(normal_rows), BULK_OUTPUT_COLUMNS
+            )
+        else:
+            normal_path.unlink()
+            local_files.remove(normal_path)
+        summary[source] = {
+            "lines": len(sotano_consolidated),
+            "units": sum(int(r.get("QUANTITY", 0) or 0) for r in sotano_consolidated),
+        }
+    return summary
 
 
 def rewrite_bulk_csvs_with_planning_reason(
@@ -3913,6 +3973,29 @@ def classify_no_recommendation_reason(row: dict[str, Any]) -> str:
     # positiva. Si alguna fuente inconsistente la deja llegar a esta tabla, no
     # la maquillamos como una transferencia cubierta.
     return "DÉFICIT SIN RECOMENDACIÓN · REVISAR COBERTURA"
+
+
+def hardcode_target_with_incoming(
+    base_target: int,
+    row: dict[str, Any],
+    incoming: float,
+) -> int:
+    """Ajusta el mínimo forzado de Otacon por el incoming en tránsito.
+
+    Aplica solo a los hardcodes (forecast 0, inventario menor a demanda, net
+    transfer bajo). Sin incoming se conserva el mínimo de siempre. Con
+    incoming, la posición es stock + incoming: si cubre la demanda de
+    Fountain9 no se fuerza nada; si no, se envía solo el faltante, sin piso
+    mínimo.
+    """
+    if incoming <= 0 or base_target <= 0:
+        return base_target
+    demand = float(row.get("PREDICTED_DEMAND", 0) or 0)
+    stock = max(float(row.get("CURRENT_INVENTORY", 0) or 0), 0.0)
+    shortfall = demand - stock - incoming
+    if shortfall <= 1e-9:
+        return 0
+    return int(math.ceil(shortfall - 1e-9))
 
 
 def build_no_recommendation_breakdown(result) -> list[dict[str, Any]]:
@@ -7390,6 +7473,7 @@ def execute_planning(
     blocked_cities: tuple[str, ...] = (),
     blocked_storages_by_store: dict[int, Iterable[str]] | None = None,
     include_insumos: bool = True,
+    restrict_insumo_90532: bool = True,
     include_avl_fill: bool = False,
     avl_doh: float = 3.0,
     block_fruver_811: bool = True,
@@ -8005,11 +8089,33 @@ def execute_planning(
             row for row in engine_plan_rows
             if row["WAREHOUSE_DESTINATION"] not in pilot_store_ids
         ]
+        hardcode_incoming_adjusted = [0]
+        hardcode_incoming_units_saved = [0]
         for row in engine_plan_rows:
             base_target, base_rule = engine.calculate_target_quantity(row, config)
             executed = naked_executed.get(
                 (int(row["WAREHOUSE_DESTINATION"]), int(row["RETAIL_ID"])), 0
             )
+            if row.get("ES_MANUAL_FORECAST_ZERO"):
+                incoming_units = max(
+                    float(
+                        catalogs.incoming_stock.get(
+                            (
+                                int(row["WAREHOUSE_DESTINATION"]),
+                                int(row["RETAIL_ID"]),
+                            ),
+                            0.0,
+                        )
+                    ),
+                    0.0,
+                )
+                adjusted_target = hardcode_target_with_incoming(
+                    base_target, row, incoming_units
+                )
+                if adjusted_target != base_target:
+                    hardcode_incoming_adjusted[0] += 1
+                    hardcode_incoming_units_saved[0] += base_target - adjusted_target
+                base_target = adjusted_target
             row["MB_TOTAL_TARGET"] = base_target
             row["FORCED_TARGET"] = max(base_target - executed, 0)
             row["FORCED_RULE"] = base_rule if row.get("ES_MANUAL_FORECAST_ZERO") else "OTACON_RESIDUAL"
@@ -8021,6 +8127,13 @@ def execute_planning(
         result = engine.plan_transfers(
             engine_plan_rows, catalogs, config, initial_result=naked_result
         )
+        if hardcode_incoming_adjusted[0]:
+            result.warnings.append(
+                "Mínimos de Otacon ajustados por incoming: "
+                f"{hardcode_incoming_adjusted[0]:,} tienda-SKU con incoming "
+                "no recibieron el mínimo forzado completo "
+                f"({hardcode_incoming_units_saved[0]:,} u menos)."
+            )
         naked_allocation_count = len(naked_result.allocation_rows)
         for allocation in result.allocation_rows[naked_allocation_count:]:
             allocation[PLANNING_REASON_COLUMN] = PLANNING_REASON_OTACON
@@ -8811,6 +8924,13 @@ def execute_planning(
             )
             local_files.append(outlier_path)
         rewrite_bulk_csvs_with_planning_reason(local_files, result)
+        sotano_ceda_summary = split_sotano_ceda_bulks(local_files, result, catalogs)
+        for sotano_source, sotano_info in sotano_ceda_summary.items():
+            result.warnings.append(
+                f"SOTANO_CEDA: origen {sotano_source} separó "
+                f"{sotano_info['lines']:,} líneas ({sotano_info['units']:,} u) "
+                f"en BulkCD_{sotano_source}_{engine.SOTANO_CEDA_SUFFIX}.csv."
+            )
         insumos_summary = append_insumos_to_bulk_444(
             local_files,
             result,
@@ -8820,6 +8940,7 @@ def execute_planning(
             include_insumos,
             run_date,
             config.default_m3_per_unit,
+            restrict_insumo_90532=restrict_insumo_90532,
         )
         # Insumos se anexan después de la escritura inicial; por eso la
         # partición definitiva ocurre aquí, cuando cada Bulk ya está completo.
@@ -12614,6 +12735,16 @@ def render() -> None:
                     "normal desde 444. No consumen tareas."
                 ),
             )
+            restrict_insumo_90532 = st.toggle(
+                "Restringir insumo 90532 a su bloque de tiendas",
+                value=True,
+                help=(
+                    "Activo: el insumo 90532 solo sale a la lista fija de tiendas "
+                    "autorizadas. Apagado: puede salir a cualquier tienda elegible "
+                    "(la que ya recibe producto del 444), con las demás reglas "
+                    "de insumos igual. El 82126 mantiene su restricción."
+                ),
+            )
         with support_center:
             block_fruver_811 = st.toggle(
                 "Bloquear FRUVER desde el origen 811",
@@ -13683,6 +13814,7 @@ def render() -> None:
                     blocked_cities=tuple(selected_blocked_cities),
                     blocked_storages_by_store=blocked_storages_by_store,
                     include_insumos=include_insumos,
+                    restrict_insumo_90532=restrict_insumo_90532,
                     include_avl_fill=include_avl_fill,
                     avl_doh=float(avl_doh),
                     block_fruver_811=block_fruver_811,

@@ -396,6 +396,9 @@ def put_unique(
 # 831 se parte hacia D+2 cuando la tienda lo requiere.
 RECIBO_DOBLE_ROOM_TEMP_SOURCES: tuple[int, ...] = (444, 831)
 RECIBO_DOBLE_SPLIT_SOURCE = 831
+# SOTANO_CEDA: SKUs que en 811 y 834 salen en una TR (Bulk) aparte de la normal.
+SOTANO_CEDA_SOURCES: tuple[int, ...] = (811, 834)
+SOTANO_CEDA_SUFFIX = "SOTANO"
 ROOM_TEMPERATURE = "Room Temperature"
 # Marca (interna) de las líneas de Venom que van en el flujo regular.
 VENOM_REGULAR_FLOW_COLUMN = "VENOM_REGULAR_FLOW"
@@ -408,30 +411,61 @@ def is_separate_venom_line(row: dict[str, Any]) -> bool:
     ).upper() and not row.get(VENOM_REGULAR_FLOW_COLUMN)
 
 
-def read_recibo_doble_sheet(
+def read_cap_recibo_sheet(
     worksheet,
-    store_capacity: dict[int, float],
     default_store_capacity_m3: float,
     warnings: list[str],
-) -> dict[int, float]:
-    """Lee RECIBO_DOBLE: columna A = warehouse, columna B = máximo (m³/pallets).
+) -> tuple[dict[int, float], dict[int, float]]:
+    """Lee CAP_RECIBO: capacidad por tienda y, opcional, el límite por recibo.
 
-    La fila 1 son encabezados. La capacidad de la tienda (CAP_RECIBO, o el
-    default si no aparece ahí) debe ser mayor o igual al máximo declarado; si
-    no, la corrida se detiene con error.
+    Columnas por encabezado: WH_ID, CAPACIDAD (o CAP, el nombre anterior) y
+    LIMITE (opcional). ORIGINAL, DIFERENCIA y cualquier otra se ignoran.
+
+    El LIMITE es el máximo de m³ (pallets) por recibo en D+1 y reemplaza a la
+    antigua hoja RECIBO_DOBLE. Solo entran al flujo de recibo doble las tiendas
+    con LIMITE menor que su CAPACIDAD; LIMITE vacío o igual a la capacidad
+    significa que no pasan por ese flujo. Un LIMITE mayor que la capacidad, o
+    cero con capacidad positiva, es un error.
+
+    Devuelve (capacidad por tienda, límite por tienda en recibo doble).
     """
-    limits: dict[int, float] = {}
+    try:
+        header_row, positions = find_header_row(worksheet, ["WH_ID", "CAPACIDAD"])
+        capacity_column = positions["CAPACIDAD"]
+    except ValueError:
+        header_row, positions = find_header_row(worksheet, ["WH_ID", "CAP"])
+        capacity_column = positions["CAP"]
+    warehouse_column = positions["WH_ID"]
+    limit_column = positions.get("LIMITE")
+
+    store_capacity: dict[int, float] = {}
+    raw_limits: dict[int, float] = {}
     for row_number, row in enumerate(
-        worksheet.iter_rows(min_row=2, values_only=True), start=2
+        worksheet.iter_rows(min_row=header_row + 1, values_only=True),
+        start=header_row + 1,
     ):
-        raw_warehouse = row[0] if len(row) > 0 else None
-        raw_limit = row[1] if len(row) > 1 else None
-        if not clean_text(raw_warehouse) and not clean_text(raw_limit):
+        def cell(index: int | None):
+            return row[index] if index is not None and index < len(row) else None
+
+        raw_warehouse = cell(warehouse_column)
+        raw_capacity = cell(capacity_column)
+        raw_limit = cell(limit_column)
+        if not any(
+            clean_text(value) for value in (raw_warehouse, raw_capacity, raw_limit)
+        ):
             continue
-        warehouse = to_id(
-            raw_warehouse, f"RECIBO_DOBLE fila {row_number}.WAREHOUSE", True
-        )
+        warehouse = to_id(raw_warehouse, "CAP_RECIBO.WH_ID", True)
         if warehouse is None:
+            continue
+        capacity = to_float(raw_capacity, default_store_capacity_m3)
+        if capacity < 0:
+            raise ValueError(
+                f"CAP_RECIBO: capacidad negativa para warehouse {warehouse}"
+            )
+        put_unique(
+            store_capacity, warehouse, capacity, warnings, "CAP_RECIBO", "min"
+        )
+        if not clean_text(raw_limit):
             continue
         try:
             limit = float(
@@ -441,32 +475,39 @@ def read_recibo_doble_sheet(
             )
         except (TypeError, ValueError):
             raise ValueError(
-                f"RECIBO_DOBLE fila {row_number}: máximo de pallets inválido "
-                f"para warehouse {warehouse}: {raw_limit!r}"
+                f"CAP_RECIBO fila {row_number}: LIMITE inválido para "
+                f"warehouse {warehouse}: {raw_limit!r}"
             ) from None
-        if not math.isfinite(limit) or limit <= 0:
+        if not math.isfinite(limit) or limit < 0:
             raise ValueError(
-                f"RECIBO_DOBLE fila {row_number}: el máximo de pallets debe ser "
-                f"mayor que 0 (warehouse {warehouse}: {raw_limit!r})"
+                f"CAP_RECIBO fila {row_number}: LIMITE inválido para "
+                f"warehouse {warehouse}: {raw_limit!r}"
             )
-        put_unique(limits, warehouse, limit, warnings, "RECIBO_DOBLE", "min")
+        put_unique(raw_limits, warehouse, limit, warnings, "CAP_RECIBO.LIMITE", "min")
 
-    invalid = [
-        (warehouse, limit, store_capacity.get(warehouse, default_store_capacity_m3))
-        for warehouse, limit in sorted(limits.items())
-        if store_capacity.get(warehouse, default_store_capacity_m3) < limit - 1e-9
-    ]
-    if invalid:
-        detail = "; ".join(
-            f"warehouse {warehouse}: RECIBO_DOBLE {limit:g} > capacidad {capacity:g}"
-            for warehouse, limit, capacity in invalid
-        )
+    limits: dict[int, float] = {}
+    over_capacity: list[str] = []
+    for warehouse, limit in sorted(raw_limits.items()):
+        capacity = store_capacity.get(warehouse, default_store_capacity_m3)
+        if limit > capacity + 1e-9:
+            over_capacity.append(
+                f"warehouse {warehouse}: LIMITE {limit:g} > CAPACIDAD {capacity:g}"
+            )
+        elif abs(limit - capacity) <= 1e-9:
+            continue  # límite = capacidad: no hay recibo doble
+        elif limit <= 0:
+            raise ValueError(
+                f"CAP_RECIBO: LIMITE debe ser mayor que 0 cuando la capacidad es "
+                f"positiva (warehouse {warehouse}: capacidad {capacity:g})"
+            )
+        else:
+            limits[warehouse] = limit
+    if over_capacity:
         raise ValueError(
-            "RECIBO_DOBLE: el máximo por recibo no puede superar la capacidad "
-            f"de CAP_RECIBO (sin fila en CAP_RECIBO se usa {default_store_capacity_m3:g}). "
-            + detail
+            "CAP_RECIBO: el LIMITE por recibo no puede superar la CAPACIDAD. "
+            + "; ".join(over_capacity)
         )
-    return limits
+    return store_capacity, limits
 
 
 # Zonas PRE MERMA de COPÉRNICO (ZonaPiso): saldo que aún no se descuenta del
@@ -838,6 +879,9 @@ class Catalogs:
     # RECIBO_DOBLE: tienda -> máximo de m³ (pallets) por transferencia en D+1.
     # Solo las tiendas listadas pasan por la partición del 831 a D+2.
     recibo_doble: dict[int, float] = field(default_factory=dict)
+    # SOTANO_CEDA (hoja opcional, columna PRODUCT_ID): en 811 y 834 estos SKUs
+    # salen en un Bulk separado del normal.
+    sotano_ceda_skus: set[int] = field(default_factory=set)
     # FARMA bloquea únicamente una combinación destino-SKU. La hoja viene de
     # IMPORTRANGE y puede no estar disponible temporalmente (#REF! en A2).
     farma_block_pairs: set[tuple[int, int]] = field(default_factory=set)
@@ -988,31 +1032,25 @@ def load_catalogs(
             if warehouse == 444 and sku is not None:
                 rackeados_444.add(sku)
 
-        store_capacity: dict[int, float] = {}
-        for row in iter_sheet_records(workbook, "CAP_RECIBO", ["WH_ID", "CAP"]):
-            warehouse = to_id(row["WH_ID"], "CAP_RECIBO.WH_ID", True)
-            if warehouse is None:
-                continue
-            capacity = to_float(row["CAP"], config.default_store_capacity_m3)
-            if capacity < 0:
-                raise ValueError(f"CAP_RECIBO: capacidad negativa para warehouse {warehouse}")
-            put_unique(
-                store_capacity,
-                warehouse,
-                capacity,
-                warnings,
-                "CAP_RECIBO",
-                "min",
-            )
+        if "CAP_RECIBO" not in workbook.sheetnames:
+            raise ValueError("Falta la pestaña obligatoria 'CAP_RECIBO'")
+        # CAP_RECIBO trae la capacidad y, en LIMITE, el máximo por recibo que
+        # antes vivía en la hoja RECIBO_DOBLE (esa hoja ya no se lee).
+        store_capacity, recibo_doble = read_cap_recibo_sheet(
+            workbook["CAP_RECIBO"],
+            config.default_store_capacity_m3,
+            warnings,
+        )
 
-        recibo_doble: dict[int, float] = {}
-        if "RECIBO_DOBLE" in workbook.sheetnames:
-            recibo_doble = read_recibo_doble_sheet(
-                workbook["RECIBO_DOBLE"],
-                store_capacity,
-                config.default_store_capacity_m3,
-                warnings,
-            )
+        sotano_ceda_skus: set[int] = set()
+        if "SOTANO_CEDA" in workbook.sheetnames:
+            sotano_ceda_skus = {
+                to_id(row["PRODUCT_ID"], "SOTANO_CEDA.PRODUCT_ID", True)
+                for row in iter_sheet_records(
+                    workbook, "SOTANO_CEDA", ["PRODUCT_ID"]
+                )
+            }
+            sotano_ceda_skus.discard(None)
 
         if copernico_paths:
             (
@@ -1184,6 +1222,8 @@ def load_catalogs(
         infaltable_products: set[tuple[int, int]] = set()
         golden_products: set[tuple[int, int]] = set()
         anchor_products: set[tuple[int, int]] = set()
+        # KVI vive en la misma hoja (columna IS_KVI); ya no existe la hoja KVI.
+        kvi_products: set[tuple[int, int]] = set()
         for row in iter_sheet_records(
             workbook,
             "GOLDEN_INFALTABLES_ANCHOR",
@@ -1193,6 +1233,7 @@ def load_catalogs(
                 "IS_INFALTABLE",
                 "IS_GOLDEN",
                 "IS_ANCHOR",
+                "IS_KVI",
             ],
         ):
             destination = to_id(
@@ -1220,19 +1261,8 @@ def load_catalogs(
                 golden_products.add(key)
             if active_flag(row["IS_ANCHOR"]):
                 anchor_products.add(key)
-
-        kvi_products: set[tuple[int, int]] = set()
-        for row in iter_sheet_records(
-            workbook,
-            "KVI",
-            ["WAREHOUSE_ID", "PRODUCT_ID", "KVI"],
-        ):
-            warehouse = to_id(row["WAREHOUSE_ID"], "KVI.WAREHOUSE_ID", True)
-            sku = to_id(row["PRODUCT_ID"], "KVI.PRODUCT_ID", True)
-            kvi_flag = clean_text(row["KVI"]).upper()
-            is_kvi = kvi_flag not in {"0", "FALSE", "FALSO", "NO", "N"}
-            if warehouse is not None and sku is not None and is_kvi:
-                kvi_products.add((warehouse, sku))
+            if active_flag(row["IS_KVI"]):
+                kvi_products.add(key)
 
         stores: dict[int, dict[str, str]] = {}
         for row in iter_sheet_records(
@@ -1409,6 +1439,7 @@ def load_catalogs(
         copernico_unusable_by_reason=copernico_unusable_by_reason,
         globally_blocked_skus=globally_blocked_skus,
         recibo_doble=recibo_doble,
+        sotano_ceda_skus=sotano_ceda_skus,
         farma_block_pairs=farma_block_pairs,
         pilot_store_ids=pilot_store_ids,
         product_catalog=product_catalog,
